@@ -93,7 +93,12 @@ function huntJobId(target: HuntTarget, depth: number): string {
 }
 
 function fixJobId(target: HuntTarget, test: string): string {
-  return `fix-${target.name}-${test.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'test'}`;
+  const slug = test
+    .split(/[^a-zA-Z0-9]+/)
+    .filter(Boolean)
+    .join('-')
+    .slice(0, 32);
+  return `fix-${target.name}-${slug || 'test'}`;
 }
 
 function createInitialState(targets: HuntTarget[], baseReruns: number, deadlineAt: string): ShiftState {

@@ -56,6 +56,7 @@ export interface HuntTallyResult {
 
 const reportFile = '.omega-json-reporter.mjs';
 const reporterSource = `import { Transform } from 'node:stream';\nexport default class JsonReporter extends Transform {\n  constructor() { super({ objectMode: true }); }\n  _transform(chunk, _encoding, callback) {\n    this.push(JSON.stringify({ type: chunk.type, ...chunk.data }) + '\\n');\n    callback();\n  }\n}\n`;
+const fixedPath = [dirname(process.execPath), '/usr/bin', '/bin', '/usr/sbin', '/sbin', '/opt/homebrew/bin', '/usr/local/bin'].join(':');
 
 function isLocalRepo(repo: string): boolean {
   return repo === 'local' || existsSync(repo) || /^(?:\.|\/|[A-Za-z]:[\\/])/.test(repo);
@@ -114,13 +115,14 @@ function copyTarget(repo: string, workspaceDir: string): void {
 }
 
 function installDependencies(workspaceDir: string): void {
-  execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: workspaceDir, stdio: 'pipe' });
+  execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: workspaceDir, stdio: 'pipe', env: { PATH: fixedPath } });
 }
 
 function runNodeTest(workspaceDir: string, rerunIndex: number, shuffleOrder: boolean): SuiteRunResult {
   const files = findTestFiles(workspaceDir);
   const ordered = shuffleOrder ? shuffle(files, rerunIndex) : files;
-  const env = { ...process.env, FLAKY_SAMPLE_SEED: String(rerunIndex) };
+  const { PATH: _ignoredPath, ...baseEnv } = process.env;
+  const env = { ...baseEnv, PATH: fixedPath, FLAKY_SAMPLE_SEED: String(rerunIndex) };
   const result = spawnSync(process.execPath, ['--test', '--test-reporter=./.omega-json-reporter.mjs', ...ordered], { cwd: workspaceDir, encoding: 'utf8', env });
   if (result.error) throw result.error;
   const runs: TestOutcome[] = [];
