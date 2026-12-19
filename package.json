@@ -1,0 +1,28 @@
+{
+  "name": "night-shift-flaky-test-hunter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "shift": "node --env-file=.env --import tsx src/cli/shift.ts",
+    "status": "tsx src/cli/status.ts",
+    "report": "tsx src/cli/report.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "^1.0.0",
+    "@future-agi/omega-memory": "^1.0.0",
+    "@future-agi/omega-sdk": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
