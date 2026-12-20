@@ -130,12 +130,20 @@ function runSetupCommands(target: HuntTarget, workspaceDir: string): void {
   }
 }
 
+function runTimeoutMs(): number {
+  const value = Number(process.env.RUN_TIMEOUT_MS ?? '600000');
+  return Number.isFinite(value) && value > 0 ? value : 600000;
+}
+
 function runNodeTest(workspaceDir: string, rerunIndex: number, testArgs: string[], testGlobs: string[], jobStateDir: string, nodeOptions?: string): SuiteRunResult {
   // NODE_OPTIONS reaches the per-file child processes that node --test spawns; CLI flags do not.
   const env = createFixedEnv({ FLAKY_SAMPLE_SEED: String(rerunIndex), ...(nodeOptions ? { NODE_OPTIONS: nodeOptions } : {}) });
   const args = ['--test', ...testArgs, '--test-reporter=./.omega-json-reporter.mjs', ...testGlobs];
-  const result = spawnSync(process.execPath, args, { cwd: workspaceDir, encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024 });
-  if (result.error) throw result.error;
+  // A hung test file (open socket, 0% CPU) never ends on its own; --test-timeout only covers single tests.
+  // SIGTERM makes node --test stop its per-file children and still report the cancelled tests as failures.
+  const result = spawnSync(process.execPath, args, { cwd: workspaceDir, encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024, timeout: runTimeoutMs(), killSignal: 'SIGTERM' });
+  const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
+  if (result.error && !timedOut) throw result.error;
   const failedTests: Array<{ id: string; message: string }> = [];
   const realWorkspaceDir = realpathSync(workspaceDir);
   let passed = 0;
@@ -151,7 +159,7 @@ function runNodeTest(workspaceDir: string, rerunIndex: number, testArgs: string[
       failedTests.push({ id, message: message.slice(0, 300) });
     }
   }
-  const record = { rerunIndex, passed, failed, total: passed + failed, failedTests };
+  const record = { rerunIndex, passed, failed, total: passed + failed, failedTests, ...(timedOut ? { timedOut: true } : {}) };
   writeFileSync(join(jobStateDir, 'runs', `rerun_${String(rerunIndex).padStart(3, '0')}.json`), `${JSON.stringify(record, null, 2)}\n`, 'utf8');
   return record;
 }
@@ -178,6 +186,12 @@ function readRunFile(path: string): SuiteRunResult {
   return JSON.parse(readFileSync(path, 'utf8')) as SuiteRunResult;
 }
 
+// node:test also reports a failing file as a pseudo-test named after the file; its real tests are listed separately.
+function isFileLevelId(id: string): boolean {
+  const [file, name] = id.split('::');
+  return file !== undefined && file === name;
+}
+
 export function tallyRuns(args: { jobStateDir: string; runs?: Record<string, string>; }): HuntTallyResult {
   const runDir = join(args.jobStateDir, 'runs');
   const paths = args.runs ? Object.values(args.runs) : readdirSync(runDir).filter((entry) => entry.endsWith('.json')).map((entry) => join(runDir, entry));
@@ -197,7 +211,7 @@ export function tallyRuns(args: { jobStateDir: string; runs?: Record<string, str
     }
   }
   const totalRuns = summaries.length;
-  const flakyTests = [...counts.entries()].filter(([, record]) => record.failed < totalRuns).map(([id, record]) => ({ id, failed: record.failed, runs: totalRuns, messages: record.messages }));
+  const flakyTests = [...counts.entries()].filter(([id, record]) => record.failed < totalRuns && !isFileLevelId(id)).map(([id, record]) => ({ id, failed: record.failed, runs: totalRuns, messages: record.messages }));
   flakyTests.sort((left, right) => left.id.localeCompare(right.id));
   const alwaysFailing = [...counts.entries()].filter(([, record]) => record.failed > 0 && record.failed === totalRuns).map(([id]) => id).sort((left, right) => left.localeCompare(right));
   return { flakyTests, alwaysFailing };
