@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { type AgentWorkflowStreamEvent } from '@future-agi/omega-core';
+import { type AgentWorkflowStreamEvent, type JsonValue } from '@future-agi/omega-core';
 import { STATE_DIR, WORKSPACES_DIR, ensureDir } from '../lib/paths.js';
 import { checkpointPath, checkpointSaver, readSavedCheckpoint } from '../omega/checkpoints.js';
 import { createHuntRunner, createHuntWorkflow, type HuntTarget, type HuntTallyResult } from '../omega/hunt-workflow.js';
+import { createFixRunner, createFixWorkflow, fixWorkflowInternals, type FixJobInput, type FixJobOutcome } from '../omega/fix-workflow.js';
 import { createShiftLogger, type ShiftLogger } from './log.js';
 
 export type ShiftJobStatus = 'pending' | 'running' | 'completed' | 'failed';
@@ -26,7 +27,8 @@ export interface FixShiftJob {
   kind: 'fix';
   target: HuntTarget;
   test: string;
-  status: 'pending';
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  baselineFailing: string[];
 }
 
 export type ShiftJob = HuntShiftJob | FixShiftJob;
@@ -176,7 +178,7 @@ function queueFixJobs(state: ShiftState, job: HuntShiftJob, logger: ShiftLogger)
   for (const test of job.flakyTests) {
     const id = fixJobId(job.target, test);
     if (state.queue.some((entry) => entry.id === id)) continue;
-    state.queue.push({ id, kind: 'fix', target: job.target, test, status: 'pending' });
+    state.queue.push({ id, kind: 'fix', target: job.target, test, status: 'pending', baselineFailing: job.flakyTests });
   }
   if (job.flakyTests.length > 0) {
     logger.logSupervisor(`queued ${job.flakyTests.length} fix job(s) for ${job.target.name}`, { flakyTests: job.flakyTests });
@@ -234,6 +236,24 @@ function pickNextHuntJob(state: ShiftState): HuntShiftJob | undefined {
   return state.queue.find((job): job is HuntShiftJob => job.kind === 'hunt' && job.status === 'pending');
 }
 
+function pickNextFixJob(state: ShiftState): FixShiftJob | undefined {
+  return state.queue.find((job): job is FixShiftJob => job.kind === 'fix' && job.status === 'pending');
+}
+
+async function runFixJob(state: ShiftState, job: FixShiftJob, logger: ShiftLogger): Promise<FixJobOutcome> {
+  const input: FixJobInput = { jobId: job.id, target: job.target, testId: job.test, baselineFailing: job.baselineFailing, jobStateDir: jobDir(job.id), workspaceRoot: WORKSPACES_DIR };
+  const workflow = createFixWorkflow();
+  const runner = createFixRunner();
+  job.status = 'running';
+  state.currentJobId = job.id;
+  saveState(state);
+  const result = await runner.run(workflow, { input: input as unknown as JsonValue });
+  job.status = 'completed';
+  delete state.currentJobId;
+  saveState(state);
+  return result.output as unknown as FixJobOutcome;
+}
+
 function attachSignalHandlers(logger: ShiftLogger): () => void {
   const handler = (signal: NodeJS.Signals) => {
     logger.logSupervisor('shift paused by operator', { signal });
@@ -283,10 +303,15 @@ export async function runShiftSupervisor(options: RunShiftOptions = {}): Promise
           continue;
         }
       }
+      const nextFix = pickNextFixJob(state);
+      if (nextFix !== undefined) {
+        await runFixJob(state, nextFix, logger);
+        continue;
+      }
       const next = pickNextHuntJob(state);
       if (next === undefined) {
         ensureHuntRound(state, logger);
-        if (pickNextHuntJob(state) === undefined) break;
+        if (pickNextHuntJob(state) === undefined && pickNextFixJob(state) === undefined) break;
         continue;
       }
       await runHuntJob(state, next, logger);
