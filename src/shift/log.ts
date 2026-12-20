@@ -36,6 +36,19 @@ function markdownLine(entry: ShiftLogEntry): string {
   return `- ${bits.join(' | ')}`;
 }
 
+// The terminal shows the readable part of the log live: supervisor decisions, fallbacks, and each
+// workflow step as it starts or fails. The files keep everything.
+function consoleLine(entry: ShiftLogEntry): string | undefined {
+  const time = entry.timestamp.slice(11, 19);
+  if (entry.scope === 'workflow') {
+    if (entry.kind === 'workflow.step.started' && entry.stepId) return `${time}  ${entry.jobId}  > ${entry.stepId}`;
+    if (entry.kind === 'workflow.step.failed') return `${time}  ${entry.jobId}  x ${entry.stepId ?? ''} ${String(entry.details?.error ?? '')}`.trimEnd();
+    return undefined;
+  }
+  const details = entry.details && Object.keys(entry.details).length > 0 ? `  ${JSON.stringify(entry.details)}` : '';
+  return `${time}  [${entry.scope}] ${entry.message}${details}`.slice(0, 400);
+}
+
 export function createShiftLogger(shiftId: string): ShiftLogger {
   const dir = ensureDir(join('runs', shiftId));
   const path = join(dir, 'log.jsonl');
@@ -43,6 +56,8 @@ export function createShiftLogger(shiftId: string): ShiftLogger {
   const write = (entry: ShiftLogEntry) => {
     appendFileSync(path, `${JSON.stringify(entry)}\n`, 'utf8');
     appendFileSync(markdownPath, `${markdownLine(entry)}\n`, 'utf8');
+    const line = consoleLine(entry);
+    if (line !== undefined) process.stdout.write(`${line}\n`);
   };
   return {
     path,
