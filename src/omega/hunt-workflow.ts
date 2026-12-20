@@ -199,9 +199,27 @@ export function tallyRuns(args: { jobStateDir: string; runs?: Record<string, str
   const totalRuns = summaries.length;
   const flakyTests = [...counts.entries()].filter(([, record]) => record.failed < totalRuns).map(([id, record]) => ({ id, failed: record.failed, runs: totalRuns, messages: record.messages }));
   flakyTests.sort((left, right) => left.id.localeCompare(right.id));
-  const alwaysFailing = [...counts.entries()].filter(([, record]) => record.failed > 0 && record.failed === totalRuns).map(([id]) => id).sort();
+  const alwaysFailing = [...counts.entries()].filter(([, record]) => record.failed > 0 && record.failed === totalRuns).map(([id]) => id).sort((left, right) => left.localeCompare(right));
   return { flakyTests, alwaysFailing };
 }
+
+// Shared JSON schema for a hunt target, used by every tool that receives one.
+const targetSchema = {
+  type: 'object',
+  properties: {
+    name: { type: 'string' },
+    repo: { type: 'string' },
+    branch: { type: 'string' },
+    prBase: { type: 'string' },
+    setup: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
+    testArgs: { type: 'array', items: { type: 'string' } },
+    testGlobs: { type: 'array', items: { type: 'string' } },
+    sonarKey: { type: 'string' },
+    nodeOptions: { type: 'string' }
+  },
+  required: ['name', 'repo'],
+  additionalProperties: false
+};
 
 const scoutTool = tool({
   name: 'hunt_scout',
@@ -209,22 +227,7 @@ const scoutTool = tool({
   inputSchema: {
     type: 'object',
     properties: {
-      target: {
-        type: 'object',
-        properties: {
-          name: { type: 'string' },
-          repo: { type: 'string' },
-          branch: { type: 'string' },
-          prBase: { type: 'string' },
-          setup: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
-          testArgs: { type: 'array', items: { type: 'string' } },
-          testGlobs: { type: 'array', items: { type: 'string' } },
-          sonarKey: { type: 'string' },
-          nodeOptions: { type: 'string' }
-        },
-        required: ['name', 'repo'],
-        additionalProperties: false
-      },
+      target: targetSchema,
       workspaceRoot: { type: 'string' },
       executionLogPath: { type: 'string' },
       jobStateDir: { type: 'string' }
@@ -252,22 +255,7 @@ const rerunTool = tool({
   inputSchema: {
     type: 'object',
     properties: {
-      target: {
-        type: 'object',
-        properties: {
-          name: { type: 'string' },
-          repo: { type: 'string' },
-          branch: { type: 'string' },
-          prBase: { type: 'string' },
-          setup: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
-          testArgs: { type: 'array', items: { type: 'string' } },
-          testGlobs: { type: 'array', items: { type: 'string' } },
-          sonarKey: { type: 'string' },
-          nodeOptions: { type: 'string' }
-        },
-        required: ['name', 'repo'],
-        additionalProperties: false
-      },
+      target: targetSchema,
       workspaceRoot: { type: 'string' },
       executionLogPath: { type: 'string' },
       jobStateDir: { type: 'string' },
