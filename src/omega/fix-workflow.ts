@@ -6,6 +6,7 @@ import {
   OmegaRuntime,
   ProviderRegistry,
   ToolRegistry,
+  type AgentWorkflowStreamEventHandler,
   agent,
   agentStep,
   defineWorkflow,
@@ -32,13 +33,14 @@ export interface FixJobInput {
 }
 
 export interface FixJobOutcome {
-  outcome: 'not-reproduced' | 'rejected-by-guard' | 'not-verified' | 'merge-ready' | 'blocked-by-sonar' | 'gate-unknown' | 'verified';
+  outcome: 'not-reproduced' | 'rejected-by-guard' | 'not-verified' | 'merge-ready' | 'blocked-by-sonar' | 'gate-unknown' | 'error';
   reason?: string;
   cause?: FlakeCause;
   evidence?: string;
   plan?: string;
   reproRate?: number;
   pAtOldRate?: number;
+  prUrl?: string;
 }
 
 interface AnalystResult {
@@ -72,7 +74,27 @@ interface FixerContext {
 
 interface FixRunnerOptions {
   model?: ModelProvider;
+  onEvent?: AgentWorkflowStreamEventHandler;
   fixer?: (ctx: FixerContext) => Promise<void>;
+  publisher?: (ctx: PublisherContext) => Promise<PublisherResult>;
+  fetchGate?: typeof fetch;
+}
+
+interface PublisherContext {
+  workspaceDir: string;
+  baseSha: string;
+  testId: string;
+  target: HuntTarget;
+  jobId: string;
+  analyst: AnalystResult;
+  repro: ReproSummary;
+  verify: VerifySummary;
+  jobStateDir: string;
+}
+
+interface PublisherResult {
+  prNumber: number;
+  prUrl: string;
 }
 
 const analystModelId = 'fix-analyst';
@@ -86,6 +108,7 @@ const fixerRules = [
   'do not commit, stash or reset: leave your change in the working tree'
 ] as const;
 const fixedGit = ['/usr/bin/git', '/opt/homebrew/bin/git', '/usr/local/bin/git'].find((binary) => existsSync(binary));
+const fixedGh = ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh'].find((binary) => existsSync(binary));
 const targetSchema = {
   type: 'object',
   properties: {
@@ -103,8 +126,9 @@ const targetSchema = {
   additionalProperties: false
 };
 
-function fixedBinary(name: 'git'): string {
-  if (fixedGit !== undefined) return fixedGit;
+function fixedBinary(name: 'git' | 'gh'): string {
+  const binary = name === 'git' ? fixedGit : fixedGh;
+  if (binary !== undefined) return binary;
   throw new Error(`Unable to find fixed ${name} binary`);
 }
 
@@ -404,7 +428,102 @@ export function fixOutcomeFromError(message: string): FixJobOutcome {
   if (message === 'not-reproduced') return { outcome: 'not-reproduced', reason: message };
   if (message.startsWith('rejected-by-guard: ')) return { outcome: 'rejected-by-guard', reason: message.slice('rejected-by-guard: '.length) };
   if (message.startsWith('not-verified: ')) return { outcome: 'not-verified', reason: message.slice('not-verified: '.length) };
-  return { outcome: 'gate-unknown', reason: message };
+  if (message.startsWith('publish-refused: ')) return { outcome: 'error', reason: message };
+  return { outcome: 'error', reason: message };
+}
+
+function formatPercent(value: number): string {
+  return `${(value * 100).toFixed(2)}%`;
+}
+
+function extractResultMessage(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    if (typeof record.message === 'string') return record.message;
+    if (typeof record.error === 'string') return record.error;
+    if (typeof record.reason === 'string') return record.reason;
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return 'unknown error';
+    }
+  }
+  return 'unknown error';
+}
+
+function githubRepoName(repo: string): string {
+  const prefix = 'https://github.com/Shlok1729/';
+  if (!repo.startsWith(prefix)) throw new Error(`publish-refused: ${repo}`);
+  const name = repo.slice(prefix.length).replace(/(?:\.git)?\/?$/, '');
+  if (name.length === 0 || name.includes('/')) throw new Error(`publish-refused: ${repo}`);
+  return name;
+}
+
+function buildPrBody(args: { testId: string; analyst: AnalystResult; repro: ReproSummary; verify: VerifySummary }): string {
+  const verifyFailed = args.verify.verifyRuns.filter((run) => run.failedTests.some((entry) => entry.id === args.testId)).length;
+  return [
+    `Test id: ${args.testId}`,
+    `Cause: ${args.analyst.cause}`,
+    `Evidence: ${args.analyst.evidence || 'n/a'}`,
+    `Plan: ${args.analyst.plan || 'n/a'}`,
+    `Repro rate: ${args.repro.failures} of ${args.repro.runs} runs (${formatPercent(args.repro.reproRate)})`,
+    `Verify result: ${verifyFailed} of ${args.verify.verifyRuns.length} failed`,
+    `pAtOldRate: ${formatPercent(args.verify.pAtOldRate)}`,
+    'Fixed by Tirion (headless), orchestrated by Omega. Nothing is merged by the agent.'
+  ].join('\n');
+}
+
+async function defaultPublishFix(args: PublisherContext): Promise<PublisherResult> {
+  const repoName = githubRepoName(args.target.repo);
+  const commitMessage = `fix(test): stabilize ${getTestName(args.testId)} [night-shift]`;
+  const body = buildPrBody({ testId: args.testId, analyst: args.analyst, repro: args.repro, verify: args.verify });
+  const bodyPath = join(args.jobStateDir, 'pr-body.md');
+  ensureDir(args.jobStateDir);
+  writeFileSync(bodyPath, `${body}\n`, 'utf8');
+  gitRaw(['reset', '--soft', args.baseSha], args.workspaceDir);
+  gitRaw(['add', '--', getTestFile(args.testId)], args.workspaceDir);
+  gitRaw(['-c', 'user.name=night-shift', '-c', 'user.email=night-shift@users.noreply.github.com', 'commit', '-m', commitMessage], args.workspaceDir);
+  gitRaw(['push', '--force', '-u', 'origin', `nightshift/${args.jobId}`], args.workspaceDir);
+  const repo = `Shlok1729/${repoName}`;
+  const existing = JSON.parse(execFileSync(fixedBinary('gh'), ['pr', 'list', '--repo', repo, '--head', `nightshift/${args.jobId}`, '--json', 'number,url'], { cwd: args.workspaceDir, encoding: 'utf8', env: createFixedEnv() }).trim() || '[]') as Array<{ number: number; url: string }>;
+  const existingMatch = existing[0];
+  if (existingMatch !== undefined) return { prNumber: existingMatch.number, prUrl: existingMatch.url };
+  const createArgs = ['pr', 'create', '--repo', repo, '--base', args.target.prBase ?? args.target.branch ?? 'main', '--head', `nightshift/${args.jobId}`, '--title', commitMessage, '--body-file', bodyPath];
+  execFileSync(fixedBinary('gh'), createArgs, { cwd: args.workspaceDir, encoding: 'utf8', env: createFixedEnv() });
+  const created = JSON.parse(execFileSync(fixedBinary('gh'), ['pr', 'list', '--repo', repo, '--head', `nightshift/${args.jobId}`, '--json', 'number,url'], { cwd: args.workspaceDir, encoding: 'utf8', env: createFixedEnv() }).trim() || '[]') as Array<{ number: number; url: string }>;
+  const match = created[0];
+  if (match !== undefined) return { prNumber: match.number, prUrl: match.url };
+  throw new Error('publish-refused: could not determine pull request number');
+}
+
+async function defaultSonarGate(args: { target: HuntTarget; prNumber: number }, fetchGate: typeof fetch = fetch): Promise<FixJobOutcome> {
+  const projectKey = args.target.sonarKey;
+  if (projectKey === undefined || projectKey.length === 0) return { outcome: 'gate-unknown', reason: 'missing sonar key' };
+  const pollMs = Number(process.env.SONAR_POLL_MS ?? '60000');
+  const timeoutMs = Number(process.env.SONAR_TIMEOUT_MS ?? '1800000');
+  const pollDelay = Number.isFinite(pollMs) && pollMs > 0 ? pollMs : 60000;
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1800000;
+  const deadline = Date.now() + timeout;
+  const url = `https://sonarcloud.io/api/qualitygates/project_status?projectKey=${encodeURIComponent(projectKey)}&pullRequest=${encodeURIComponent(String(args.prNumber))}`;
+  while (true) {
+    try {
+      const response = await fetchGate(url);
+      if (response.ok) {
+        const payload = await response.json() as { projectStatus?: { status?: string } };
+        const status = payload.projectStatus?.status;
+        if (status === 'OK') return { outcome: 'merge-ready' };
+        if (status === 'ERROR') return { outcome: 'blocked-by-sonar', reason: 'sonar status ERROR' };
+        if (status !== 'NONE') return { outcome: 'gate-unknown', reason: `sonar status ${status ?? 'missing'}` };
+      } else {
+        return { outcome: 'gate-unknown', reason: `sonar status ${response.status}` };
+      }
+    } catch (error) {
+      return { outcome: 'gate-unknown', reason: String(error) };
+    }
+    if (Date.now() >= deadline) return { outcome: 'gate-unknown', reason: 'sonar gate timeout' };
+    await new Promise((resolve) => setTimeout(resolve, pollDelay));
+  }
 }
 
 function buildFixTools(options: FixRunnerOptions): {
@@ -417,6 +536,8 @@ function buildFixTools(options: FixRunnerOptions): {
   fixer: ReturnType<typeof tool>;
   guard: ReturnType<typeof tool>;
   verifyTally: ReturnType<typeof tool>;
+  publish: ReturnType<typeof tool>;
+  sonarGate: ReturnType<typeof tool>;
   summary: ReturnType<typeof tool>;
 } {
   const prepare = tool({
@@ -613,6 +734,78 @@ function buildFixTools(options: FixRunnerOptions): {
     }
   });
 
+  const publish = tool({
+    name: 'fix_publish',
+    description: 'Publish the fixed test change as a pull request and reuse an existing PR when present.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceDir: { type: 'string' },
+        baseSha: { type: 'string' },
+        testId: { type: 'string' },
+        target: targetSchema,
+        jobId: { type: 'string' },
+        jobStateDir: { type: 'string' },
+        analyst: {
+          type: 'object',
+          properties: {
+            cause: { type: 'string' },
+            evidence: { type: 'string' },
+            plan: { type: 'string' }
+          },
+          required: ['cause', 'evidence', 'plan'],
+          additionalProperties: false
+        },
+        repro: {
+          type: 'object',
+          properties: {
+            reproRate: { type: 'number' },
+            failures: { type: 'number' },
+            runs: { type: 'number' },
+            messages: { type: 'array', items: { type: 'string' } }
+          },
+          required: ['reproRate', 'failures', 'runs', 'messages'],
+          additionalProperties: false
+        },
+        verify: {
+          type: 'object',
+          properties: {
+            reproRate: { type: 'number' },
+            pAtOldRate: { type: 'number' },
+            verifyRuns: { type: 'array', items: { type: 'object' } }
+          },
+          required: ['reproRate', 'pAtOldRate', 'verifyRuns'],
+          additionalProperties: false
+        }
+      },
+      required: ['workspaceDir', 'baseSha', 'testId', 'target', 'jobId', 'jobStateDir', 'analyst', 'repro', 'verify'],
+      additionalProperties: false
+    },
+    execute: async (input) => {
+      const job = input as unknown as PublisherContext;
+      const publisher = options.publisher ?? defaultPublishFix;
+      return await publisher(job) as unknown as JsonValue;
+    }
+  });
+
+  const sonarGate = tool({
+    name: 'fix_sonar_gate',
+    description: 'Poll SonarCloud until the gate is known for the published pull request.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: targetSchema,
+        prNumber: { type: 'number' }
+      },
+      required: ['target', 'prNumber'],
+      additionalProperties: false
+    },
+    execute: async (input) => {
+      const job = input as unknown as { target: HuntTarget; prNumber: number };
+      return await defaultSonarGate(job, options.fetchGate ?? fetch) as unknown as JsonValue;
+    }
+  });
+
   const summary = tool({
     name: 'fix_summary',
     description: 'Merge the analyst, reproduce summary, and verify tally into the final fix outcome.',
@@ -649,25 +842,45 @@ function buildFixTools(options: FixRunnerOptions): {
           },
           required: ['reproRate', 'pAtOldRate', 'verifyRuns'],
           additionalProperties: false
+        },
+        publish: {
+          type: 'object',
+          properties: {
+            prNumber: { type: 'number' },
+            prUrl: { type: 'string' }
+          },
+          required: ['prNumber', 'prUrl'],
+          additionalProperties: false
+        },
+        gate: {
+          type: 'object',
+          properties: {
+            outcome: { type: 'string' },
+            reason: { type: 'string' }
+          },
+          required: ['outcome'],
+          additionalProperties: false
         }
       },
-      required: ['analyst', 'repro', 'verify'],
+      required: ['analyst', 'repro', 'verify', 'publish', 'gate'],
       additionalProperties: false
     },
     execute: (input) => {
-      const payload = input as unknown as { analyst: AnalystResult; repro: ReproSummary; verify: VerifySummary };
+      const payload = input as unknown as { analyst: AnalystResult; repro: ReproSummary; verify: VerifySummary; publish: PublisherResult; gate: FixJobOutcome };
       return {
-        outcome: 'verified',
+        outcome: payload.gate.outcome,
+        reason: payload.gate.reason,
         cause: payload.analyst.cause,
         evidence: payload.analyst.evidence,
         plan: payload.analyst.plan,
         reproRate: payload.repro.reproRate,
-        pAtOldRate: payload.verify.pAtOldRate
+        pAtOldRate: payload.verify.pAtOldRate,
+        prUrl: payload.publish.prUrl
       } as unknown as JsonValue;
     }
   });
 
-  return { prepare, reproduce, reproTally, gateRepro, analystInput, analystParse, fixer, guard, verifyTally: verifyTallyTool, summary };
+  return { prepare, reproduce, reproTally, gateRepro, analystInput, analystParse, fixer, guard, verifyTally: verifyTallyTool, publish, sonarGate, summary };
 }
 
 function ensureWorkspace(job: FixJobInput, dir: string): void {
@@ -705,7 +918,9 @@ export function createFixWorkflow(job?: FixJobInput) {
     steps.push(toolStep(id, 'fix_run', { arguments: { target: '{{input.target}}', workspaceDir: '{{nodes.prepare.content.workspaceDir}}', runsDir: '{{input.jobStateDir}}/verify', runIndex: index } }));
   }
   steps.push(toolStep('verify_tally', 'fix_verify_tally', { arguments: { jobStateDir: '{{input.jobStateDir}}', targetTest: '{{input.testId}}', baselineFailing: '{{input.baselineFailing}}' } }));
-  steps.push(toolStep('fix_summary', 'fix_summary', { arguments: { analyst: '{{nodes.analyst_parse.content}}', repro: '{{nodes.repro_tally.content}}', verify: '{{nodes.verify_tally.content}}' } }));
+  steps.push(toolStep('publish', 'fix_publish', { arguments: { workspaceDir: '{{nodes.prepare.content.workspaceDir}}', baseSha: '{{nodes.prepare.content.baseSha}}', testId: '{{input.testId}}', target: '{{input.target}}', jobId: '{{input.jobId}}', jobStateDir: '{{input.jobStateDir}}', analyst: '{{nodes.analyst_parse.content}}', repro: '{{nodes.repro_tally.content}}', verify: '{{nodes.verify_tally.content}}' } }));
+  steps.push(toolStep('sonar_gate', 'fix_sonar_gate', { arguments: { target: '{{input.target}}', prNumber: '{{nodes.publish.content.prNumber}}' } }));
+  steps.push(toolStep('fix_summary', 'fix_summary', { arguments: { analyst: '{{nodes.analyst_parse.content}}', repro: '{{nodes.repro_tally.content}}', verify: '{{nodes.verify_tally.content}}', publish: '{{nodes.publish.content}}', gate: '{{nodes.sonar_gate.content}}' } }));
   steps.push(outputStep('output', { inputFrom: 'nodes.fix_summary.content' }));
   return defineWorkflow({ id: workflowId, name: workflowName, steps }).workflow;
 }
@@ -723,10 +938,12 @@ export function createFixRunner(options: FixRunnerOptions = {}) {
   tools.register(fixTools.fixer);
   tools.register(fixTools.guard);
   tools.register(fixTools.verifyTally);
+  tools.register(fixTools.publish);
+  tools.register(fixTools.sonarGate);
   tools.register(fixTools.summary);
   const providers = new ProviderRegistry().register(model);
   const runtime = new OmegaRuntime({ tools, providers });
-  return new AgentWorkflowRunner({ runtime });
+  return new AgentWorkflowRunner({ runtime, ...(options.onEvent ? { onEvent: options.onEvent } : {}) });
 }
 
 export function fixWorkflowTools(options: FixRunnerOptions = {}) {

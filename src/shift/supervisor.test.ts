@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync, mkdtempSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -24,6 +24,36 @@ function waitForCheckpoint(path: string, testName: string): Promise<void> {
 }
 
 describe('shift supervisor', () => {
+  it('marks a missing clone as failed and still starts the next job', async () => {
+    const repoRoot = process.cwd();
+    const root = mkdtempSync(join(tmpdir(), 'night-shift-supervisor-clone-failure-'));
+    writeFileSync(join(root, 'targets.json'), JSON.stringify([
+      { name: 'missing', repo: join(root, 'does-not-exist') },
+      { name: 'fixture', repo: 'local', testGlobs: ['*.test.mjs'] }
+    ], null, 2));
+    const checkpoint = join(root, 'state', 'jobs', 'hunt-fixture-d1', 'checkpoint.json');
+    const statePath = join(root, 'state', 'shift.json');
+    const script = join(repoRoot, 'src/cli/shift.ts');
+    const tsxLoader = join(repoRoot, 'node_modules/tsx/dist/loader.mjs');
+    const run = spawn(process.execPath, ['--import', tsxLoader, script], {
+      cwd: root,
+      env: {
+        ...process.env,
+        RERUNS: '1',
+        SHIFT_HOURS: '0.01',
+        MAX_MODEL_CALLS_PER_HOUR: '60'
+      },
+      stdio: 'ignore'
+    });
+    await waitForCheckpoint(checkpoint, 'rerun_001');
+    run.kill('SIGKILL');
+    await new Promise<void>((resolve) => run.once('exit', () => resolve()));
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as { queue: Array<{ id: string; kind: string; status: string }> };
+    expect(state.queue.find((job) => job.id === 'hunt-missing-d1')).toMatchObject({ kind: 'hunt', status: 'failed' });
+    expect(state.queue.some((job) => job.id === 'hunt-fixture-d1' && job.status !== 'pending')).toBe(true);
+    rmSync(root, { recursive: true, force: true });
+  }, 60_000);
+
   it('resumes after SIGKILL without repeating completed reruns', async () => {
     const repoRoot = process.cwd();
     const root = mkdtempSync(join(tmpdir(), 'night-shift-supervisor-'));

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createFixRunner, createFixWorkflow, guardFixDiff, verifyTally } from './fix-workflow.js';
+import { createFixRunner, createFixWorkflow, fixWorkflowTools, guardFixDiff, verifyTally } from './fix-workflow.js';
 
 function initRepo(): string {
   const root = mkdtempSync(join(tmpdir(), 'night-shift-fix-workflow-'));
@@ -61,6 +61,70 @@ describe('fix workflow helpers', () => {
     expect(guardFixDiff({ workspaceDir: root, testFile, baseSha })).toEqual({ ok: true });
   });
 
+  it('refuses to publish a non-Shlok1729 repo', async () => {
+    const tools = fixWorkflowTools();
+    const jobStateDir = mkdtempSync(join(tmpdir(), 'night-shift-publish-refusal-'));
+    await expect(tools.publish.execute({
+      workspaceDir: join(jobStateDir, 'workspace'),
+      baseSha: 'HEAD',
+      testId: 'flaky.test.mjs::randomly failing test',
+      target: { name: 'fixture', repo: 'local' },
+      jobId: 'fixture',
+      jobStateDir,
+      analyst: { cause: 'randomness', evidence: 'x', plan: 'y' },
+      repro: { reproRate: 0.5, failures: 2, runs: 4, messages: ['boom'] },
+      verify: { reproRate: 0.5, pAtOldRate: 0.25, verifyRuns: [] }
+    } as never, {} as never)).rejects.toThrow('publish-refused: local');
+  });
+
+  it('polls the sonar gate until it resolves', async () => {
+    const previousPoll = process.env.SONAR_POLL_MS;
+    const previousTimeout = process.env.SONAR_TIMEOUT_MS;
+    process.env.SONAR_POLL_MS = '1';
+    process.env.SONAR_TIMEOUT_MS = '5';
+    try {
+      let sequenceCalls = 0;
+      const readyTools = fixWorkflowTools({
+        fetchGate: async () => {
+          sequenceCalls += 1;
+          return {
+            ok: true,
+            async json() {
+              return { projectStatus: { status: sequenceCalls < 3 ? 'NONE' : 'OK' } };
+            }
+          } as Response;
+        }
+      });
+      const ready = await readyTools.sonarGate.execute({ target: { name: 'fixture', repo: 'https://github.com/Shlok1729/fixture', sonarKey: 'fixture' }, prNumber: 17 } as never, {} as never) as { outcome: string };
+      expect(ready.outcome).toBe('merge-ready');
+
+      const blockedTools = fixWorkflowTools({
+        fetchGate: async () => ({
+          ok: true,
+          async json() {
+            return { projectStatus: { status: 'ERROR' } };
+          }
+        } as Response)
+      });
+      const blocked = await blockedTools.sonarGate.execute({ target: { name: 'fixture', repo: 'https://github.com/Shlok1729/fixture', sonarKey: 'fixture' }, prNumber: 18 } as never, {} as never) as { outcome: string };
+      expect(blocked.outcome).toBe('blocked-by-sonar');
+
+      const timeoutTools = fixWorkflowTools({
+        fetchGate: async () => ({
+          ok: true,
+          async json() {
+            return { projectStatus: { status: 'NONE' } };
+          }
+        } as Response)
+      });
+      const timeout = await timeoutTools.sonarGate.execute({ target: { name: 'fixture', repo: 'https://github.com/Shlok1729/fixture', sonarKey: 'fixture' }, prNumber: 19 } as never, {} as never) as { outcome: string };
+      expect(timeout.outcome).toBe('gate-unknown');
+    } finally {
+      process.env.SONAR_POLL_MS = previousPoll;
+      process.env.SONAR_TIMEOUT_MS = previousTimeout;
+    }
+  });
+
   it('runs the fix workflow end to end on the flaky sample fixture', async () => {
     const previousReproRuns = process.env.REPRO_RUNS;
     const previousVerifyRuns = process.env.VERIFY_RUNS;
@@ -71,7 +135,7 @@ describe('fix workflow helpers', () => {
       const jobStateDir = join(root, 'state', 'jobs', 'fix-fixture');
       const input = {
         jobId: 'fixture',
-        target: { name: 'fixture', repo: 'local', testGlobs: ['*.test.mjs'] },
+        target: { name: 'fixture', repo: 'local', sonarKey: 'fixture', testGlobs: ['*.test.mjs'] },
         testId: 'flaky.test.mjs::randomly failing test',
         baselineFailing: [],
         jobStateDir,
@@ -91,11 +155,22 @@ describe('fix workflow helpers', () => {
           const path = join(workspaceDir, 'flaky.test.mjs');
           const original = readFileSync(path, 'utf8');
           writeFileSync(path, original.replace('shouldFail(process.env.FLAKY_SAMPLE_SEED)', 'false'));
+        },
+        publisher: async () => ({ prNumber: 7, prUrl: 'https://github.com/Shlok1729/fixture/pull/7' }),
+        fetchGate: async (url) => {
+          expect(url).toContain('projectKey=fixture');
+          expect(url).toContain('pullRequest=7');
+          return {
+            ok: true,
+            async json() {
+              return { projectStatus: { status: 'OK' } };
+            }
+          } as Response;
         }
       });
       const run = await runner.run(workflow, { input });
       expect(run.status).toBe('succeeded');
-      expect(run.output).toMatchObject({ outcome: 'verified', cause: 'randomness', evidence: 'x', plan: 'y' });
+      expect(run.output).toMatchObject({ outcome: 'merge-ready', cause: 'randomness', evidence: 'x', plan: 'y', prUrl: 'https://github.com/Shlok1729/fixture/pull/7' });
       expect(readFileSync(join(jobStateDir, 'fixer-prompt.md'), 'utf8')).toContain('Test id: flaky.test.mjs::randomly failing test');
       expect(readFileSync(join(root, 'workspaces', 'fix-fixture', 'flaky.test.mjs'), 'utf8')).toContain('if (false)');
       expect(readdirSync(join(jobStateDir, 'repro'))).toHaveLength(4);
