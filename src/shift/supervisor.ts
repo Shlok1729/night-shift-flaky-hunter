@@ -50,7 +50,7 @@ export interface RunShiftOptions {
 
 const statePath = join(STATE_DIR, 'shift.json');
 const jobsDir = join(STATE_DIR, 'jobs');
-const defaults = { baseReruns: Number(process.env.RERUNS ?? '6'), shiftHours: Number(process.env.SHIFT_HOURS ?? '8') };
+const defaults = { baseReruns: Number(process.env.RERUNS ?? '6'), maxReruns: Number(process.env.MAX_RERUNS ?? '100'), shiftHours: Number(process.env.SHIFT_HOURS ?? '8') };
 
 function jobDir(jobId: string): string {
   return join(jobsDir, jobId);
@@ -81,6 +81,11 @@ function defaultTargets(): HuntTarget[] {
       const target: HuntTarget = { name, repo };
       if (typeof record.branch === 'string') target.branch = record.branch;
       if (typeof record.prBase === 'string') target.prBase = record.prBase;
+      if (Array.isArray(record.setup)) target.setup = record.setup.filter((entry): entry is string[] => Array.isArray(entry) && entry.every((item) => typeof item === 'string'));
+    if (Array.isArray(record.testArgs)) target.testArgs = record.testArgs.filter((item): item is string => typeof item === 'string');
+    if (Array.isArray(record.testGlobs)) target.testGlobs = record.testGlobs.filter((item): item is string => typeof item === 'string');
+    if (typeof record.sonarKey === 'string') target.sonarKey = record.sonarKey;
+      if (typeof record.nodeOptions === 'string') target.nodeOptions = record.nodeOptions;
       return [target];
     });
   } catch {
@@ -154,7 +159,8 @@ function ensureHuntRound(state: ShiftState, logger: ShiftLogger): void {
   if (currentJobs.length === 0 || currentJobs.some((job) => job.status !== 'completed')) return;
   if (Date.now() >= Date.parse(state.deadlineAt)) return;
   const nextDepth = currentDepth + 1;
-  const reruns = state.baseReruns * 2 ** (nextDepth - 1);
+  const cap = Number.isFinite(defaults.maxReruns) && defaults.maxReruns > 0 ? defaults.maxReruns : 100;
+  const reruns = Math.min(cap, state.baseReruns * 2 ** (nextDepth - 1));
   for (const job of currentJobs) {
     const target = job.target;
     const nextId = huntJobId(target, nextDepth);
@@ -187,10 +193,16 @@ async function runHuntJob(state: ShiftState, job: HuntShiftJob, logger: ShiftLog
       name: job.target.name,
       repo: job.target.repo,
       ...(job.target.branch !== undefined ? { branch: job.target.branch } : {}),
-      ...(job.target.prBase !== undefined ? { prBase: job.target.prBase } : {})
+      ...(job.target.prBase !== undefined ? { prBase: job.target.prBase } : {}),
+      ...(job.target.setup !== undefined ? { setup: job.target.setup } : {}),
+      ...(job.target.testArgs !== undefined ? { testArgs: job.target.testArgs } : {}),
+      ...(job.target.testGlobs !== undefined ? { testGlobs: job.target.testGlobs } : {}),
+      ...(job.target.sonarKey !== undefined ? { sonarKey: job.target.sonarKey } : {}),
+      ...(job.target.nodeOptions !== undefined ? { nodeOptions: job.target.nodeOptions } : {})
     },
     workspaceRoot: WORKSPACES_DIR,
-    executionLogPath
+    executionLogPath,
+    jobStateDir
   } as const;
   const onEvent = createJobLogger(state, job, logger);
   const checkpoint = existsSync(checkpointPath(jobStateDir)) ? readSavedCheckpoint(jobStateDir) : null;
@@ -211,7 +223,7 @@ async function runHuntJob(state: ShiftState, job: HuntShiftJob, logger: ShiftLog
   const output = result.output as unknown as HuntTallyResult;
   job.status = 'completed';
   job.currentStep = 'finished';
-  job.flakyTests = output.flakyTests.map((entry) => entry.name);
+  job.flakyTests = output.flakyTests.map((entry) => entry.id);
   delete state.currentJobId;
   queueFixJobs(state, job, logger);
   saveState(state);

@@ -1,6 +1,6 @@
-import { cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, realpathSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AgentWorkflowRunner,
@@ -22,40 +22,41 @@ export interface HuntTarget {
   repo: string;
   branch?: string;
   prBase?: string;
+  setup?: string[][];
+  testArgs?: string[];
+  testGlobs?: string[];
+  sonarKey?: string;
+  nodeOptions?: string;
 }
 
 export interface HuntWorkflowInput {
   target: HuntTarget;
   workspaceRoot: string;
   executionLogPath: string;
+  jobStateDir: string;
 }
 
 export interface TestOutcome {
-  name: string;
+  id: string;
   status: 'passed' | 'failed';
+  message?: string;
 }
 
 export interface SuiteRunResult {
   rerunIndex: number;
-  shuffled: boolean;
-  framework: string;
-  workspaceDir: string;
-  results: TestOutcome[];
   passed: number;
   failed: number;
+  total: number;
+  failedTests: Array<{ id: string; message: string }>;
 }
 
 export interface HuntTallyResult {
-  target: HuntTarget;
-  framework: string;
-  workspaceDir: string;
-  runs: Record<string, SuiteRunResult>;
-  flakyTests: Array<{ name: string; passed: number; failed: number }>;
-  counts: Record<string, { passed: number; failed: number }>;
+  flakyTests: Array<{ id: string; failed: number; runs: number; messages: string[] }>;
+  alwaysFailing: string[];
 }
 
 const reportFile = '.omega-json-reporter.mjs';
-const reporterSource = `import { Transform } from 'node:stream';\nexport default class JsonReporter extends Transform {\n  constructor() { super({ objectMode: true }); }\n  _transform(chunk, _encoding, callback) {\n    this.push(JSON.stringify({ type: chunk.type, ...chunk.data }) + '\\n');\n    callback();\n  }\n}\n`;
+const reporterSource = `import { Transform } from 'node:stream';\nconst text = (value) => (value && typeof value === 'object' && 'message' in value ? String(value.message) : value === undefined ? undefined : String(value));\nexport default class JsonReporter extends Transform {\n  constructor() { super({ objectMode: true }); }\n  _transform(chunk, _encoding, callback) {\n    if (chunk.type === 'test:pass' || chunk.type === 'test:fail') {\n      const { name, file, details } = chunk.data;\n      const error = details?.error;\n      const out = { type: chunk.type, name, file, details: { type: details?.type, ...(error ? { error: { message: text(error.cause) ?? text(error) } } : {}) } };\n      this.push(JSON.stringify(out) + '\\n');\n    }\n    callback();\n  }\n}\n`;
 const fixedPath = [dirname(process.execPath), '/usr/bin', '/bin', '/usr/sbin', '/sbin', '/opt/homebrew/bin', '/usr/local/bin'].join(':');
 const fixedBinaries = {
   git: ['/usr/bin/git', '/opt/homebrew/bin/git', '/usr/local/bin/git'].find((binary) => existsSync(binary)),
@@ -90,17 +91,6 @@ function writeReporter(workspaceDir: string): string {
   return path;
 }
 
-function shuffle<T>(items: readonly T[], seed: number): T[] {
-  const out = [...items];
-  let state = (seed || 1) >>> 0;
-  for (let index = out.length - 1; index > 0; index -= 1) {
-    state = (state * 1664525 + 1013904223) >>> 0;
-    const swap = state % (index + 1);
-    [out[index], out[swap]] = [out[swap] as T, out[index] as T];
-  }
-  return out;
-}
-
 function findTestFiles(workspaceDir: string): string[] {
   const entries = readdirSync(workspaceDir, { withFileTypes: true });
   return entries.filter((entry) => entry.isFile() && /\.(?:test|spec)\.(?:mjs|js|cjs|ts)$/.test(entry.name)).map((entry) => entry.name).sort();
@@ -117,40 +107,59 @@ function detectFramework(workspaceDir: string): string {
   return 'unknown';
 }
 
-function copyTarget(repo: string, workspaceDir: string): void {
+function copyTarget(target: HuntTarget, workspaceDir: string): void {
   rmSync(workspaceDir, { recursive: true, force: true });
   ensureDir(workspaceDir);
-  const source = fixtureSource(repo);
+  const source = fixtureSource(target.repo);
   if (isLocalRepo(source)) {
     cpSync(source, workspaceDir, { recursive: true });
     return;
   }
-  execFileSync(requireBinary('git', fixedBinaries.git), ['clone', '--depth', '1', source, workspaceDir], { stdio: 'pipe' });
+  const branch = target.branch ?? 'main';
+  execFileSync(requireBinary('git', fixedBinaries.git), ['clone', '--depth', '1', '--branch', branch, source, workspaceDir], { stdio: 'pipe' });
 }
 
 function installDependencies(workspaceDir: string): void {
   execFileSync(requireBinary('npm', fixedBinaries.npm), ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: workspaceDir, stdio: 'pipe', env: createFixedEnv() });
 }
 
-function runNodeTest(workspaceDir: string, rerunIndex: number, shuffleOrder: boolean): SuiteRunResult {
-  const files = findTestFiles(workspaceDir);
-  const ordered = shuffleOrder ? shuffle(files, rerunIndex) : files;
-  const env = createFixedEnv({ FLAKY_SAMPLE_SEED: String(rerunIndex) });
-  const result = spawnSync(process.execPath, ['--test', '--test-reporter=./.omega-json-reporter.mjs', ...ordered], { cwd: workspaceDir, encoding: 'utf8', env });
-  if (result.error) throw result.error;
-  const runs: TestOutcome[] = [];
-  for (const line of (result.stdout ?? '').trim().split('\n').filter(Boolean)) {
-    const event = JSON.parse(line) as { type: string; name?: string };
-    if (event.type === 'test:pass' || event.type === 'test:fail') runs.push({ name: event.name ?? 'unnamed', status: event.type === 'test:pass' ? 'passed' : 'failed' });
+function runSetupCommands(target: HuntTarget, workspaceDir: string): void {
+  for (const command of target.setup ?? []) {
+    if (command[0] !== 'npm') throw new Error('Only npm setup commands are supported');
+    execFileSync(requireBinary('npm', fixedBinaries.npm), command.slice(1), { cwd: workspaceDir, stdio: 'pipe', env: createFixedEnv() });
   }
-  const passed = runs.filter((entry) => entry.status === 'passed').length;
-  const failed = runs.filter((entry) => entry.status === 'failed').length;
-  return { rerunIndex, shuffled: shuffleOrder, framework: 'node:test', workspaceDir, results: runs, passed, failed } as unknown as SuiteRunResult;
 }
 
-function runSuite(args: { target: HuntTarget; workspaceRoot: string; executionLogPath: string; rerunIndex: number; shuffle: boolean; }): SuiteRunResult {
+function runNodeTest(workspaceDir: string, rerunIndex: number, testArgs: string[], testGlobs: string[], jobStateDir: string, nodeOptions?: string): SuiteRunResult {
+  // NODE_OPTIONS reaches the per-file child processes that node --test spawns; CLI flags do not.
+  const env = createFixedEnv({ FLAKY_SAMPLE_SEED: String(rerunIndex), ...(nodeOptions ? { NODE_OPTIONS: nodeOptions } : {}) });
+  const args = ['--test', ...testArgs, '--test-reporter=./.omega-json-reporter.mjs', ...testGlobs];
+  const result = spawnSync(process.execPath, args, { cwd: workspaceDir, encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024 });
+  if (result.error) throw result.error;
+  const failedTests: Array<{ id: string; message: string }> = [];
+  const realWorkspaceDir = realpathSync(workspaceDir);
+  let passed = 0;
+  let failed = 0;
+  for (const line of (result.stdout ?? '').trim().split('\n').filter(Boolean)) {
+    const event = JSON.parse(line) as { type: string; name?: string; file?: string; details?: { type?: string; error?: { message?: string } } };
+    if (event.details?.type === 'suite') continue;
+    const id = event.file && event.name ? `${relative(realWorkspaceDir, event.file)}::${event.name}` : event.name ?? 'unnamed';
+    if (event.type === 'test:pass') passed += 1;
+    if (event.type === 'test:fail') {
+      failed += 1;
+      const message = event.details?.error?.message ?? 'unknown failure';
+      failedTests.push({ id, message: message.slice(0, 300) });
+    }
+  }
+  const record = { rerunIndex, passed, failed, total: passed + failed, failedTests };
+  writeFileSync(join(jobStateDir, 'runs', `rerun_${String(rerunIndex).padStart(3, '0')}.json`), `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+  return record;
+}
+
+function runSuite(args: { target: HuntTarget; workspaceRoot: string; executionLogPath: string; jobStateDir: string; rerunIndex: number; }): SuiteRunResult {
   const workspaceDir = workspaceDirFor(args.target, args.workspaceRoot);
   ensureDir(dirname(args.executionLogPath));
+  ensureDir(join(args.jobStateDir, 'runs'));
   if (!existsSync(join(workspaceDir, reportFile))) writeReporter(workspaceDir);
   const alreadyExecuted = (() => {
     try {
@@ -160,28 +169,38 @@ function runSuite(args: { target: HuntTarget; workspaceRoot: string; executionLo
     }
   })();
   if (!alreadyExecuted) {
-    appendJsonLine(args.executionLogPath, { timestamp: new Date().toISOString(), target: args.target.name, rerunIndex: args.rerunIndex, shuffle: args.shuffle });
+    appendJsonLine(args.executionLogPath, { timestamp: new Date().toISOString(), target: args.target.name, rerunIndex: args.rerunIndex });
   }
-  const framework = detectFramework(workspaceDir);
-  if (framework !== 'node:test') {
-    throw new Error(`Unsupported framework: ${framework}`);
-  }
-  return runNodeTest(workspaceDir, args.rerunIndex, args.shuffle);
+  return runNodeTest(workspaceDir, args.rerunIndex, args.target.testArgs ?? [], args.target.testGlobs ?? [], args.jobStateDir, args.target.nodeOptions);
 }
 
-function tallyRuns(args: { target: HuntTarget; workspaceDir: string; framework: string; runs: Record<string, SuiteRunResult>; }): HuntTallyResult {
-  const counts: Record<string, { passed: number; failed: number }> = {};
-  for (const run of Object.values(args.runs)) {
-    for (const result of run.results) {
-      const record = counts[result.name] ?? { passed: 0, failed: 0 };
-      if (result.status === 'passed') record.passed += 1;
-      else record.failed += 1;
-      counts[result.name] = record;
+function readRunFile(path: string): SuiteRunResult {
+  return JSON.parse(readFileSync(path, 'utf8')) as SuiteRunResult;
+}
+
+export function tallyRuns(args: { jobStateDir: string; runs?: Record<string, string>; }): HuntTallyResult {
+  const runDir = join(args.jobStateDir, 'runs');
+  const paths = args.runs ? Object.values(args.runs) : readdirSync(runDir).filter((entry) => entry.endsWith('.json')).map((entry) => join(runDir, entry));
+  // A run that reported no tests at all (crash, setup failure) says nothing about flakiness.
+  const summaries = paths.map((path) => readRunFile(path)).filter((summary) => summary.total > 0);
+  if (summaries.length === 0) return { flakyTests: [], alwaysFailing: [] };
+  const counts = new Map<string, { failed: number; messages: string[]; seenMessages: Set<string> }>();
+  for (const summary of summaries) {
+    for (const failure of summary.failedTests) {
+      const record = counts.get(failure.id) ?? { failed: 0, messages: [], seenMessages: new Set<string>() };
+      record.failed += 1;
+      if (record.seenMessages.size < 3 && !record.seenMessages.has(failure.message)) {
+        record.seenMessages.add(failure.message);
+        record.messages.push(failure.message);
+      }
+      counts.set(failure.id, record);
     }
   }
-  const flakyTests = Object.entries(counts).filter(([, record]) => record.passed >= 1 && record.failed >= 1).map(([name, record]) => ({ name, ...record }));
-  flakyTests.sort((left, right) => left.name.localeCompare(right.name));
-  return { target: args.target, framework: args.framework, workspaceDir: args.workspaceDir, runs: args.runs, flakyTests, counts } as unknown as HuntTallyResult;
+  const totalRuns = summaries.length;
+  const flakyTests = [...counts.entries()].filter(([, record]) => record.failed < totalRuns).map(([id, record]) => ({ id, failed: record.failed, runs: totalRuns, messages: record.messages }));
+  flakyTests.sort((left, right) => left.id.localeCompare(right.id));
+  const alwaysFailing = [...counts.entries()].filter(([, record]) => record.failed > 0 && record.failed === totalRuns).map(([id]) => id).sort();
+  return { flakyTests, alwaysFailing };
 }
 
 const scoutTool = tool({
@@ -196,27 +215,34 @@ const scoutTool = tool({
           name: { type: 'string' },
           repo: { type: 'string' },
           branch: { type: 'string' },
-          prBase: { type: 'string' }
+          prBase: { type: 'string' },
+          setup: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
+          testArgs: { type: 'array', items: { type: 'string' } },
+          testGlobs: { type: 'array', items: { type: 'string' } },
+          sonarKey: { type: 'string' },
+          nodeOptions: { type: 'string' }
         },
         required: ['name', 'repo'],
         additionalProperties: false
       },
       workspaceRoot: { type: 'string' },
-      executionLogPath: { type: 'string' }
+      executionLogPath: { type: 'string' },
+      jobStateDir: { type: 'string' }
     },
-    required: ['target', 'workspaceRoot', 'executionLogPath'],
+    required: ['target', 'workspaceRoot', 'executionLogPath', 'jobStateDir'],
     additionalProperties: false
   },
   execute: (input) => {
     const typed = input.target as unknown as HuntTarget;
     const workspaceRoot = input.workspaceRoot as string;
     const executionLogPath = input.executionLogPath as string;
+    const jobStateDir = input.jobStateDir as string;
     const workspaceDir = workspaceDirFor(typed, workspaceRoot);
-    copyTarget(typed.repo, workspaceDir);
+    copyTarget(typed, workspaceDir);
     installDependencies(workspaceDir);
-    const framework = detectFramework(workspaceDir);
-    const initial = runSuite({ target: typed, workspaceRoot, executionLogPath, rerunIndex: 0, shuffle: false });
-    return { target: typed, workspaceDir, framework, initial } as unknown as JsonValue;
+    runSetupCommands(typed, workspaceDir);
+    const initial = runSuite({ target: typed, workspaceRoot, executionLogPath, jobStateDir, rerunIndex: 0 });
+    return { workspaceDir, initial } as unknown as JsonValue;
   }
 });
 
@@ -232,26 +258,31 @@ const rerunTool = tool({
           name: { type: 'string' },
           repo: { type: 'string' },
           branch: { type: 'string' },
-          prBase: { type: 'string' }
+          prBase: { type: 'string' },
+          setup: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
+          testArgs: { type: 'array', items: { type: 'string' } },
+          testGlobs: { type: 'array', items: { type: 'string' } },
+          sonarKey: { type: 'string' },
+          nodeOptions: { type: 'string' }
         },
         required: ['name', 'repo'],
         additionalProperties: false
       },
       workspaceRoot: { type: 'string' },
       executionLogPath: { type: 'string' },
-      rerunIndex: { type: 'number' },
-      shuffle: { type: 'boolean' }
+      jobStateDir: { type: 'string' },
+      rerunIndex: { type: 'number' }
     },
-    required: ['target', 'workspaceRoot', 'executionLogPath', 'rerunIndex', 'shuffle'],
+    required: ['target', 'workspaceRoot', 'executionLogPath', 'jobStateDir', 'rerunIndex'],
     additionalProperties: false
   },
   execute: (input) => {
     const target = input.target as unknown as HuntTarget;
     const workspaceRoot = input.workspaceRoot as string;
     const executionLogPath = input.executionLogPath as string;
+    const jobStateDir = input.jobStateDir as string;
     const rerunIndex = input.rerunIndex as number;
-    const shuffle = input.shuffle as boolean;
-    return runSuite({ target, workspaceRoot, executionLogPath, rerunIndex, shuffle }) as unknown as JsonValue;
+    return runSuite({ target, workspaceRoot, executionLogPath, jobStateDir, rerunIndex }) as unknown as JsonValue;
   }
 });
 
@@ -261,43 +292,27 @@ const tallyTool = tool({
   inputSchema: {
     type: 'object',
     properties: {
-      target: {
-        type: 'object',
-        properties: {
-          name: { type: 'string' },
-          repo: { type: 'string' },
-          branch: { type: 'string' },
-          prBase: { type: 'string' }
-        },
-        required: ['name', 'repo'],
-        additionalProperties: false
-      },
-      workspaceDir: { type: 'string' },
-      framework: { type: 'string' },
-      runs: { type: 'object' }
+      jobStateDir: { type: 'string' }
     },
-    required: ['target', 'workspaceDir', 'framework', 'runs'],
+    required: ['jobStateDir'],
     additionalProperties: false
   },
   execute: (input) => {
-    const target = input.target as unknown as HuntTarget;
-    const workspaceDir = input.workspaceDir as string;
-    const framework = input.framework as string;
-    const runs = input.runs as unknown as Record<string, SuiteRunResult>;
-    return tallyRuns({ target, workspaceDir, framework, runs }) as unknown as JsonValue;
+    const jobStateDir = input.jobStateDir as string;
+    return tallyRuns({ jobStateDir }) as unknown as JsonValue;
   }
 });
 
 export function createHuntWorkflow(target: HuntTarget, reruns: number) {
   const steps = [inputStep()];
-  steps.push(toolStep('scout', 'hunt_scout', { arguments: { target: target as unknown as JsonValue, workspaceRoot: '{{input.workspaceRoot}}', executionLogPath: '{{input.executionLogPath}}' } }));
-  const tallyRuns: Record<string, string> = { baseline: '{{nodes.scout.content.initial}}' };
+  steps.push(toolStep('scout', 'hunt_scout', { arguments: { target: target as unknown as JsonValue, workspaceRoot: '{{input.workspaceRoot}}', executionLogPath: '{{input.executionLogPath}}', jobStateDir: '{{input.jobStateDir}}' } }));
+  const runPaths: Record<string, string> = {};
   for (let index = 1; index <= reruns; index += 1) {
     const id = `rerun_${String(index).padStart(3, '0')}`;
-    steps.push(toolStep(id, 'hunt_rerun', { arguments: { target: target as unknown as JsonValue, workspaceRoot: '{{input.workspaceRoot}}', executionLogPath: '{{input.executionLogPath}}', rerunIndex: index, shuffle: index % 2 === 1 } }));
-    tallyRuns[id] = `{{nodes.${id}.content}}`;
+    steps.push(toolStep(id, 'hunt_rerun', { arguments: { target: target as unknown as JsonValue, workspaceRoot: '{{input.workspaceRoot}}', executionLogPath: '{{input.executionLogPath}}', jobStateDir: '{{input.jobStateDir}}', rerunIndex: index } }));
+    runPaths[id] = `{{nodes.${id}.content}}`;
   }
-  steps.push(toolStep('tally', 'hunt_tally', { arguments: { target: target as unknown as JsonValue, workspaceDir: '{{nodes.scout.content.workspaceDir}}', framework: '{{nodes.scout.content.framework}}', runs: tallyRuns as unknown as JsonValue } }));
+  steps.push(toolStep('tally', 'hunt_tally', { arguments: { jobStateDir: '{{input.jobStateDir}}' } }));
   steps.push(outputStep('output', { inputFrom: 'nodes.tally.content' }));
   return defineWorkflow({ id: `hunt-${target.name}`, name: `Hunt ${target.name}`, steps }).workflow;
 }

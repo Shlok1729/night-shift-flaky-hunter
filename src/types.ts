@@ -7,6 +7,11 @@ export interface TargetConfig {
   repo: string;
   branch?: string;
   prBase?: string;
+  setup?: string[][];
+  testArgs?: string[];
+  testGlobs?: string[];
+  sonarKey?: string;
+  nodeOptions?: string;
 }
 
 export interface RunStepLog {
