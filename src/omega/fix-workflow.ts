@@ -185,6 +185,30 @@ function readRunFiles(runsDir: string): SuiteRunResult[] {
     .map((entry) => JSON.parse(readFileSync(join(runsDir, entry), 'utf8')) as SuiteRunResult);
 }
 
+const huntEvidenceFile = 'hunt-evidence.json';
+
+export interface HuntEvidence {
+  failed: number;
+  runs: number;
+  messages: string[];
+}
+
+/** Reproduction evidence: the overnight hunt's own runs (same machine, same night) plus any extra repro runs. */
+function combinedRepro(jobStateDir: string, testId: string): ReproSummary {
+  const own = summarizeReproRuns(readRunFiles(join(jobStateDir, 'repro')), testId);
+  const path = join(jobStateDir, huntEvidenceFile);
+  if (!existsSync(path)) return own;
+  const hunt = JSON.parse(readFileSync(path, 'utf8')) as HuntEvidence;
+  const failures = own.failures + hunt.failed;
+  const runs = own.runs + hunt.runs;
+  return { reproRate: runs === 0 ? 0 : failures / runs, failures, runs, messages: [...new Set([...hunt.messages, ...own.messages])].slice(0, 3) };
+}
+
+export function writeHuntEvidence(jobStateDir: string, evidence: HuntEvidence): void {
+  ensureDir(jobStateDir);
+  writeFileSync(join(jobStateDir, huntEvidenceFile), `${JSON.stringify(evidence)}\n`, 'utf8');
+}
+
 function summarizeReproRuns(runs: SuiteRunResult[], testId: string): ReproSummary {
   const totalRuns = runs.length;
   const failures = runs.filter((run) => run.failedTests.some((entry) => entry.id === testId)).length;
@@ -456,17 +480,21 @@ export function guardFixDiff(args: { workspaceDir: string; testFile: string; bas
   return { ok: true };
 }
 
-export function verifyTally(args: { targetTest: string; baselineFailing: string[]; reproduce: SuiteRunResult[]; verify: SuiteRunResult[] }): { ok: boolean; reason?: string; pAtOldRate: number } {
+export function verifyTally(args: { targetTest: string; baselineFailing: string[]; reproduce: SuiteRunResult[]; verify: SuiteRunResult[]; reproRate?: number }): { ok: boolean; reason?: string; pAtOldRate: number } {
   const reproFails = args.reproduce.filter((run) => run.failedTests.some((entry) => entry.id === args.targetTest)).length;
-  const reproRate = args.reproduce.length === 0 ? 0 : reproFails / args.reproduce.length;
+  const reproRate = args.reproRate ?? (args.reproduce.length === 0 ? 0 : reproFails / args.reproduce.length);
+  // Chance of this many clean verify runs if the test were still as flaky as measured before the fix.
+  const pAtOldRate = (1 - reproRate) ** args.verify.length;
   const verifyFails = args.verify.filter((run) => run.failedTests.some((entry) => entry.id === args.targetTest)).length;
-  if (verifyFails > 0) return { ok: false, reason: 'target test still fails', pAtOldRate: (1 - reproRate) ** args.verify.length };
-  for (const test of args.baselineFailing) {
-    const reproCount = args.reproduce.filter((run) => run.failedTests.some((entry) => entry.id === test)).length;
-    const verifyCount = args.verify.filter((run) => run.failedTests.some((entry) => entry.id === test)).length;
-    if (verifyCount > reproCount) return { ok: false, reason: `baseline failing test got worse: ${test}`, pAtOldRate: (1 - reproRate) ** args.verify.length };
+  if (verifyFails > 0) return { ok: false, reason: `target test still fails (${verifyFails} of ${args.verify.length} runs)`, pAtOldRate };
+  // The fixer may only edit the target's file, so any other test in that file must keep passing.
+  const testFile = getTestFile(args.targetTest);
+  const baseline = new Set(args.baselineFailing);
+  for (const run of args.verify) {
+    const broken = run.failedTests.find((entry) => entry.id !== args.targetTest && getTestFile(entry.id) === testFile && !baseline.has(entry.id));
+    if (broken) return { ok: false, reason: `another test in ${testFile} failed: ${broken.id}`, pAtOldRate };
   }
-  return { ok: true, pAtOldRate: (1 - reproRate) ** args.verify.length };
+  return { ok: true, pAtOldRate };
 }
 
 export function fixOutcomeFromError(message: string): FixJobOutcome {
@@ -657,8 +685,7 @@ function buildFixTools(options: FixRunnerOptions): {
     execute: (input) => {
       const jobStateDir = input.jobStateDir as string;
       const testId = input.testId as string;
-      const runs = readRunFiles(join(jobStateDir, 'repro'));
-      return summarizeReproRuns(runs, testId) as unknown as JsonValue;
+      return combinedRepro(jobStateDir, testId) as unknown as JsonValue;
     }
   });
 
@@ -784,9 +811,10 @@ function buildFixTools(options: FixRunnerOptions): {
       const baselineFailing = input.baselineFailing as string[];
       const reproduce = readRunFiles(join(jobStateDir, 'repro'));
       const verifyRuns = readRunFiles(join(jobStateDir, 'verify'));
-      const summary = verifyTally({ targetTest, baselineFailing, reproduce, verify: verifyRuns });
+      const { reproRate } = combinedRepro(jobStateDir, targetTest);
+      const summary = verifyTally({ targetTest, baselineFailing, reproduce, verify: verifyRuns, reproRate });
       if (!summary.ok) throw new Error(`not-verified: ${summary.reason ?? 'unknown reason'}`);
-      return { reproRate: reproduce.length === 0 ? 0 : reproduce.filter((run) => run.failedTests.some((entry) => entry.id === targetTest)).length / reproduce.length, pAtOldRate: summary.pAtOldRate, verifyRuns } as unknown as JsonValue;
+      return { reproRate, pAtOldRate: summary.pAtOldRate, verifyRuns } as unknown as JsonValue;
     }
   });
 
@@ -898,7 +926,7 @@ function analystAgentSpec(): ReturnType<typeof agent> {
 }
 
 export function createFixWorkflow(job?: FixJobInput) {
-  const reproRuns = Number(process.env.REPRO_RUNS ?? '12');
+  const reproRuns = Number(process.env.REPRO_RUNS ?? '0'); // 0: the hunt's own runs are the reproduction evidence
   const verifyRuns = Number(process.env.VERIFY_RUNS ?? '30');
   const workflowId = job ? `fix-${job.jobId}` : 'fix-workflow';
   const workflowName = job ? `Fix ${job.jobId}` : 'Fix workflow';

@@ -230,6 +230,26 @@ describe('fix workflow helpers', () => {
       verify: [{ rerunIndex: 1, passed: 1, failed: 1, total: 2, failedTests: [{ id: 'suite.test.js::target', message: 'still boom' }] }]
     });
     expect(rejected.ok).toBe(false);
-    expect(rejected.reason).toBe('target test still fails');
+    expect(rejected.reason).toBe('target test still fails (1 of 1 runs)');
+
+    const sameFile = verifyTally({
+      targetTest: 'suite.test.js::target',
+      baselineFailing: [],
+      reproduce: [],
+      reproRate: 0.25,
+      verify: [{ rerunIndex: 1, passed: 1, failed: 1, total: 2, failedTests: [{ id: 'suite.test.js::neighbour', message: 'broken by the fix' }] }]
+    });
+    expect(sameFile.ok).toBe(false);
+    expect(sameFile.reason).toBe('another test in suite.test.js failed: suite.test.js::neighbour');
+    expect(sameFile.pAtOldRate).toBeCloseTo(0.75);
+
+    const otherFile = verifyTally({
+      targetTest: 'suite.test.js::target',
+      baselineFailing: [],
+      reproduce: [],
+      reproRate: 0.5,
+      verify: [{ rerunIndex: 1, passed: 1, failed: 1, total: 2, failedTests: [{ id: 'other.test.js::unrelated', message: 'its own flake' }] }]
+    });
+    expect(otherFile.ok).toBe(true);
   });
 });

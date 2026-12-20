@@ -5,7 +5,7 @@ import { type AgentWorkflowStreamEvent, type JsonValue } from '@future-agi/omega
 import { STATE_DIR, WORKSPACES_DIR, ensureDir } from '../lib/paths.js';
 import { checkpointPath, checkpointSaver, readSavedCheckpoint } from '../omega/checkpoints.js';
 import { createHuntRunner, createHuntWorkflow, type HuntTarget, type HuntTallyResult } from '../omega/hunt-workflow.js';
-import { createFixRunner, createFixWorkflow, extractResultMessage, fixWorkflowInternals, type FixJobInput, type FixJobOutcome } from '../omega/fix-workflow.js';
+import { createFixRunner, createFixWorkflow, extractResultMessage, fixWorkflowInternals, writeHuntEvidence, type HuntEvidence, type FixJobInput, type FixJobOutcome } from '../omega/fix-workflow.js';
 import { createShiftLogger, type ShiftLogger } from './log.js';
 
 export type ShiftJobStatus = 'pending' | 'running' | 'completed' | 'failed';
@@ -20,6 +20,8 @@ export interface HuntShiftJob {
   reruns: number;
   currentStep?: string;
   flakyTests: string[];
+  /** Per flaky test: how often it failed in this hunt round, with its failure messages. */
+  flakyEvidence?: Record<string, HuntEvidence>;
   alwaysFailing: string[];
   error?: string;
 }
@@ -31,6 +33,7 @@ export interface FixShiftJob {
   test: string;
   status: 'pending' | 'running' | 'completed' | 'failed';
   baselineFailing: string[];
+  huntEvidence?: HuntEvidence;
   currentStep?: string;
   outcome?: FixJobOutcome;
   error?: string;
@@ -215,7 +218,8 @@ function queueFixJobs(state: ShiftState, job: HuntShiftJob, logger: ShiftLogger)
   for (const test of job.flakyTests) {
     const id = fixJobId(job.target, test);
     if (state.queue.some((entry) => entry.id === id)) continue;
-    state.queue.push({ id, kind: 'fix', target: job.target, test, status: 'pending', baselineFailing: job.alwaysFailing });
+    const huntEvidence = job.flakyEvidence?.[test];
+    state.queue.push({ id, kind: 'fix', target: job.target, test, status: 'pending', baselineFailing: job.alwaysFailing, ...(huntEvidence ? { huntEvidence } : {}) });
   }
   if (job.flakyTests.length > 0) {
     logger.logSupervisor(`queued ${job.flakyTests.length} fix job(s) for ${job.target.name}`, { flakyTests: job.flakyTests, alwaysFailing: job.alwaysFailing });
@@ -264,6 +268,7 @@ async function runHuntJob(state: ShiftState, job: HuntShiftJob, logger: ShiftLog
   job.status = 'completed';
   job.currentStep = 'finished';
   job.flakyTests = output.flakyTests.map((entry) => entry.id);
+  job.flakyEvidence = Object.fromEntries(output.flakyTests.map((entry) => [entry.id, { failed: entry.failed, runs: entry.runs, messages: entry.messages }]));
   job.alwaysFailing = output.alwaysFailing;
   delete state.currentJobId;
   queueFixJobs(state, job, logger);
@@ -286,6 +291,8 @@ async function runFixJob(state: ShiftState, job: FixShiftJob, logger: ShiftLogge
   const workflow = createFixWorkflow();
   const jobStateDir = jobDir(job.id);
   const checkpoint = existsSync(checkpointPath(jobStateDir)) ? readSavedCheckpoint(jobStateDir) : null;
+  // The hunt's own runs are the reproduction evidence: same machine, same night.
+  if (!checkpoint && job.huntEvidence) writeHuntEvidence(jobStateDir, job.huntEvidence);
   const onEvent = createJobLogger(state, job, logger);
   const runner = createFixRunner({ onEvent });
   job.status = 'running';
