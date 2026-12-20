@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createFixRunner, createFixWorkflow, fixWorkflowTools, guardFixDiff, verifyTally } from './fix-workflow.js';
+import { createFixRunner, createFixWorkflow, fixerChain, fixWorkflowTools, guardFixDiff, recordSetupChanges, verifyTally } from './fix-workflow.js';
 
 function initRepo(): string {
   const root = mkdtempSync(join(tmpdir(), 'night-shift-fix-workflow-'));
@@ -40,6 +40,31 @@ describe('fix workflow helpers', () => {
     writeFileSync(join(extraRoot, testFile), 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("ok", () => {\n  assert.equal(1, 2);\n});\n');
     writeFileSync(join(extraRoot, otherFile), 'export const x = 2;\n');
     expect(guardFixDiff({ workspaceDir: extraRoot, testFile })).toEqual({ ok: false, reason: 'diff must touch only the target test file' });
+  });
+
+  it('ignores files that setup changed before the fixer, unless the fixer changes them again', () => {
+    const testFile = 'sample.test.js';
+    const root = initRepo();
+    writeFileSync(join(root, testFile), 'import assert from "node:assert/strict";\nassert.equal(1, 1);\n');
+    writeFileSync(join(root, 'package-lock.json'), '{"lockfileVersion":3}\n');
+    execFileSync('git', ['add', '-A'], { cwd: root, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'baseline'], { cwd: root, stdio: 'pipe' });
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+    writeFileSync(join(root, 'package-lock.json'), '{"lockfileVersion":3,"changedBy":"npm install"}\n');
+    recordSetupChanges(root);
+    writeFileSync(join(root, testFile), 'import assert from "node:assert/strict";\nassert.equal(2, 2);\n');
+    expect(guardFixDiff({ workspaceDir: root, testFile, baseSha })).toEqual({ ok: true });
+    writeFileSync(join(root, 'package-lock.json'), '{"lockfileVersion":3,"changedBy":"the fixer"}\n');
+    expect(guardFixDiff({ workspaceDir: root, testFile, baseSha })).toEqual({ ok: false, reason: 'diff must touch only the target test file' });
+  });
+
+  it('reads the fixer model chain from the environment', () => {
+    expect(fixerChain({ FIXER_CHAIN: 'google:gemini-3.8-flash, openai:gpt-5.4-mini' })).toEqual([
+      { profile: 'google', model: 'gemini-3.8-flash' },
+      { profile: 'openai', model: 'gpt-5.4-mini' }
+    ]);
+    expect(fixerChain({ FIXER_MODEL: 'gemini-3.5-flash-lite' })).toEqual([{ profile: 'google', model: 'gemini-3.5-flash-lite' }]);
+    expect(fixerChain({}).every((entry) => entry.profile === 'google')).toBe(true);
   });
 
   it('checks against the base commit even when the fixer commits, and rejects fewer assertions', () => {

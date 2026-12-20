@@ -33,7 +33,7 @@ export interface FixJobInput {
 }
 
 export interface FixJobOutcome {
-  outcome: 'not-reproduced' | 'rejected-by-guard' | 'not-verified' | 'merge-ready' | 'blocked-by-sonar' | 'gate-unknown' | 'error';
+  outcome: 'not-reproduced' | 'fixer-failed' | 'rejected-by-guard' | 'not-verified' | 'merge-ready' | 'blocked-by-sonar' | 'gate-unknown' | 'error';
   reason?: string;
   cause?: FlakeCause;
   evidence?: string;
@@ -282,39 +282,61 @@ function readStatusLines(workspaceDir: string): string[] {
   return status.length === 0 ? [] : status.split(/\r?\n/).filter(Boolean);
 }
 
-function changedFiles(workspaceDir: string): string[] {
-  const diff = git(['diff', '--name-only'], workspaceDir);
-  return diff.length === 0 ? [] : diff.split(/\r?\n/).filter(Boolean);
-}
-
 function writeJsonlRecord(path: string, record: JsonValue): void {
   writeFileSync(path, `${JSON.stringify(record)}\n`, 'utf8');
 }
 
+const defaultFixerChain = 'google:gemini-3.8-flash,google:gemini-flash-latest,google:gemini-3-flash-preview,google:gemini-3.5-flash-lite';
+
+// "profile:model" entries tried in order. A free-tier model that is out of daily quota fails fast,
+// so the next one gets the job. Paid models are only used if FIXER_CHAIN names them.
+export function fixerChain(env: NodeJS.ProcessEnv = process.env): Array<{ profile: string; model: string }> {
+  const raw = env.FIXER_CHAIN ?? (env.FIXER_MODEL ? `${env.FIXER_PROFILE ?? 'google'}:${env.FIXER_MODEL}` : defaultFixerChain);
+  return raw.split(',').map((entry) => entry.trim()).filter(Boolean).flatMap((entry) => {
+    const split = entry.indexOf(':');
+    return split > 0 ? [{ profile: entry.slice(0, split), model: entry.slice(split + 1) }] : [];
+  });
+}
+
+/** Files the fixer changed: compared with the commit recorded in prepare, ignoring untouched setup changes. */
+export function fixerChangedFiles(workspaceDir: string): string[] {
+  const basePath = join(workspaceDir, baseShaFile);
+  const base = existsSync(basePath) ? readFileSync(basePath, 'utf8').trim() : 'HEAD';
+  return git(['diff', '--name-only', base], workspaceDir).split(/\r?\n/).filter(Boolean).filter((path) => !isUnchangedSetupFile(workspaceDir, path));
+}
+
 async function defaultFixerRun(args: FixerContext): Promise<{ exitCode: number; changedFiles: string[] }> {
   const tirion = process.env.TIRION_BIN ?? '/Users/shlok/.local/bin/tirion';
-  const profile = createShellSubagentProfile({
-    id: 'tirion-fixer',
-    name: 'Tirion fixer',
-    command: tirion,
-    args: [
-      '-C', args.workspaceDir,
-      '--prompt', `@${args.promptPath}`,
-      '--build-provider-profile', process.env.FIXER_PROFILE ?? 'google',
-      '--build-base-model', process.env.FIXER_MODEL ?? 'gemini-3-flash-preview',
-      '--reasoning-effort', 'low',
-      '--access', 'workspace',
-      '--prompt-permission-mode', 'fail-on-ask',
-      '--max-model-requests', process.env.FIXER_MAX_REQUESTS ?? '12',
-      '--format', 'jsonl'
-    ],
-    env: { HOME: process.env.HOME ?? '', PATH: createFixedEnv().PATH ?? '' },
-    timeoutMs: 15 * 60 * 1000
-  });
   const runner = new CommandSubagentRunner({ defaultTimeoutMs: 15 * 60 * 1000 });
-  const result = await runner.run({ task: args.prompt, profile, sandbox: new LocalSandbox(args.workspaceDir) });
-  writeJsonlRecord(join(args.job.jobStateDir, fixerJsonlName), subagentRunResultToJson(result));
-  return { exitCode: result.exitCode, changedFiles: changedFiles(args.workspaceDir) };
+  const attempts: JsonValue[] = [];
+  let exitCode = 1;
+  for (const { profile: providerProfile, model } of fixerChain()) {
+    const profile = createShellSubagentProfile({
+      id: 'tirion-fixer',
+      name: `Tirion fixer (${providerProfile}:${model})`,
+      command: tirion,
+      args: [
+        '-C', args.workspaceDir,
+        '--prompt', `@${args.promptPath}`,
+        '--build-provider-profile', providerProfile,
+        '--build-base-model', model,
+        '--reasoning-effort', 'low',
+        '--access', 'workspace',
+        '--prompt-permission-mode', 'fail-on-ask',
+        '--max-model-requests', process.env.FIXER_MAX_REQUESTS ?? '12',
+        '--format', 'jsonl'
+      ],
+      env: { HOME: process.env.HOME ?? '', PATH: createFixedEnv().PATH ?? '' },
+      timeoutMs: 15 * 60 * 1000
+    });
+    const result = await runner.run({ task: args.prompt, profile, sandbox: new LocalSandbox(args.workspaceDir) });
+    attempts.push(subagentRunResultToJson(result));
+    exitCode = result.exitCode;
+    // Stop at the first model that finished, or that changed something (guard and verify judge the change).
+    if (result.exitCode === 0 || fixerChangedFiles(args.workspaceDir).length > 0) break;
+  }
+  writeFileSync(join(args.job.jobStateDir, fixerJsonlName), attempts.map((attempt) => JSON.stringify(attempt)).join('\n') + '\n', 'utf8');
+  return { exitCode, changedFiles: fixerChangedFiles(args.workspaceDir) };
 }
 
 export function writeFixerPrompt(args: FixerContext): string {
@@ -349,7 +371,7 @@ export async function runFixer(job: FixJobInput, workspaceDir: string, testFile:
     return { ...result, promptPath };
   }
   await fixer({ job, workspaceDir, testFile, promptPath, prompt, repro, analyst });
-  const changed = changedFiles(workspaceDir);
+  const changed = fixerChangedFiles(workspaceDir);
   writeJsonlRecord(join(job.jobStateDir, fixerJsonlName), {
     id: 'fixer',
     profileId: 'injected-fixer',
@@ -390,9 +412,28 @@ function collectFailureMessages(runsDir: string, testId: string): string[] {
 const assertionPattern = /\b(?:assert|expect)\b/;
 const disablingPattern = /\.skip\b|\bskip\s*:|\.only\b|\btodo\b/i;
 
+const setupChangesFile = join('.git', 'night-shift-setup-changes.json');
+const baseShaFile = join('.git', 'night-shift-base-sha');
+
+// Setup (npm install, generate-pem, ...) can modify tracked files such as package-lock.json before the
+// fixer runs. Record them with their content hash so the guard can tell setup changes from fixer changes.
+export function recordSetupChanges(workspaceDir: string): void {
+  const changed = git(['diff', '--name-only', 'HEAD'], workspaceDir).split(/\r?\n/).filter(Boolean);
+  const hashes = Object.fromEntries(changed.map((path) => [path, git(['hash-object', '--', path], workspaceDir).trim()]));
+  writeFileSync(join(workspaceDir, setupChangesFile), `${JSON.stringify(hashes)}\n`, 'utf8');
+}
+
+function isUnchangedSetupFile(workspaceDir: string, path: string): boolean {
+  const recordPath = join(workspaceDir, setupChangesFile);
+  if (!existsSync(recordPath)) return false;
+  const hashes = JSON.parse(readFileSync(recordPath, 'utf8')) as Record<string, string>;
+  const recorded = hashes[path];
+  return recorded !== undefined && existsSync(join(workspaceDir, path)) && git(['hash-object', '--', path], workspaceDir).trim() === recorded;
+}
+
 export function guardFixDiff(args: { workspaceDir: string; testFile: string; baseSha?: string }): { ok: boolean; reason?: string } {
   const base = args.baseSha ?? 'HEAD';
-  const diff = git(['diff', '--name-only', base], args.workspaceDir).split(/\r?\n/).filter(Boolean);
+  const diff = git(['diff', '--name-only', base], args.workspaceDir).split(/\r?\n/).filter(Boolean).filter((path) => !isUnchangedSetupFile(args.workspaceDir, path));
   if (diff.length === 0) return { ok: false, reason: 'the fixer changed nothing' };
   if (diff.length !== 1 || diff[0] !== args.testFile) return { ok: false, reason: 'diff must touch only the target test file' };
   const patch = gitRaw(['diff', base, '--', args.testFile], args.workspaceDir).toString('utf8').split(/\r?\n/);
@@ -427,6 +468,7 @@ export function verifyTally(args: { targetTest: string; baselineFailing: string[
 export function fixOutcomeFromError(message: string): FixJobOutcome {
   if (message === 'not-reproduced') return { outcome: 'not-reproduced', reason: message };
   if (message.startsWith('rejected-by-guard: ')) return { outcome: 'rejected-by-guard', reason: message.slice('rejected-by-guard: '.length) };
+  if (message.startsWith('fixer-failed: ')) return { outcome: 'fixer-failed', reason: message.slice('fixer-failed: '.length) };
   if (message.startsWith('not-verified: ')) return { outcome: 'not-verified', reason: message.slice('not-verified: '.length) };
   if (message.startsWith('publish-refused: ')) return { outcome: 'error', reason: message };
   return { outcome: 'error', reason: message };
@@ -474,8 +516,15 @@ function buildPrBody(args: { testId: string; analyst: AnalystResult; repro: Repr
   ].join('\n');
 }
 
+function assertIsFork(repoName: string): void {
+  // The prefix check alone would also accept this project's own repo; only forks may receive PRs.
+  const isFork = execFileSync(fixedBinary('gh'), ['api', `repos/Shlok1729/${repoName}`, '--jq', '.fork'], { encoding: 'utf8', env: createFixedEnv() }).trim();
+  if (isFork !== 'true') throw new Error(`publish-refused: Shlok1729/${repoName} is not a fork`);
+}
+
 async function defaultPublishFix(args: PublisherContext): Promise<PublisherResult> {
   const repoName = githubRepoName(args.target.repo);
+  assertIsFork(repoName);
   const commitMessage = `fix(test): stabilize ${getTestName(args.testId)} [night-shift]`;
   const body = buildPrBody({ testId: args.testId, analyst: args.analyst, repro: args.repro, verify: args.verify });
   const bodyPath = join(args.jobStateDir, 'pr-body.md');
@@ -563,6 +612,8 @@ function buildFixTools(options: FixRunnerOptions): {
       ensureWorkspace(job, dir);
       // The guard diffs against this commit, so a fixer that commits on its own cannot hide changes.
       const baseSha = git(['rev-parse', 'HEAD'], dir).trim();
+      recordSetupChanges(dir);
+      writeFileSync(join(dir, baseShaFile), `${baseSha}\n`, 'utf8');
       return { workspaceDir: dir, testFile: getTestFile(job.testId), baseSha } as unknown as JsonValue;
     }
   });
@@ -685,6 +736,7 @@ function buildFixTools(options: FixRunnerOptions): {
       const repro: ReproSummary = { reproRate: job.reproRate, failures: 0, runs: 0, messages: job.messages };
       const analyst: AnalystResult = { cause: job.cause, evidence: job.evidence, plan: job.plan };
       const result = await runFixer(job, job.workspaceDir, job.testFile, repro, analyst, options.fixer);
+      if (result.changedFiles.length === 0) throw new Error(`fixer-failed: no change (exit ${result.exitCode}); see fixer.jsonl`);
       return { exitCode: result.exitCode, changedFiles: result.changedFiles } as unknown as JsonValue;
     }
   });
@@ -892,7 +944,9 @@ function ensureWorkspace(job: FixJobInput, dir: string): void {
 }
 
 function analystAgentSpec(): ReturnType<typeof agent> {
-  return agent({ name: 'fix analyst', instructions: 'Return strict JSON with cause, evidence, and plan.', model: analystModelId });
+  // tools: [] matters: without it a lone agent in a workflow is offered every registered tool, and a real
+  // run saw the analyst call fix_prepare and fix_fixer on its own. The analyst only reads and answers.
+  return agent({ name: 'fix analyst', instructions: 'Return strict JSON with cause, evidence, and plan.', model: analystModelId, tools: [] });
 }
 
 export function createFixWorkflow(job?: FixJobInput) {
