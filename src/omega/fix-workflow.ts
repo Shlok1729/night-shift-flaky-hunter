@@ -20,7 +20,7 @@ import {
 import { CommandSubagentRunner, createShellSubagentProfile, LocalSandbox, subagentRunResultToJson } from '@future-agi/omega-core';
 import { ensureDir } from '../lib/paths.js';
 import { createModel } from './models.js';
-import { createFixedEnv, prepareWorkspace, runSuiteOnce, type HuntTarget, type SuiteRunResult } from './hunt-workflow.js';
+import { createFixedEnv, prepareWorkspace, runSuiteOnce, targetSchema, type HuntTarget, type SuiteRunResult } from './hunt-workflow.js';
 import type { FlakeCause } from '../types.js';
 
 export interface FixJobInput {
@@ -109,20 +109,24 @@ const fixerRules = [
 ] as const;
 const fixedGit = ['/usr/bin/git', '/opt/homebrew/bin/git', '/usr/local/bin/git'].find((binary) => existsSync(binary));
 const fixedGh = ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh'].find((binary) => existsSync(binary));
-const targetSchema = {
+
+// Schemas shared by the publish and summary tools.
+const analystResultSchema = {
   type: 'object',
-  properties: {
-    name: { type: 'string' },
-    repo: { type: 'string' },
-    branch: { type: 'string' },
-    prBase: { type: 'string' },
-    setup: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
-    testArgs: { type: 'array', items: { type: 'string' } },
-    testGlobs: { type: 'array', items: { type: 'string' } },
-    sonarKey: { type: 'string' },
-    nodeOptions: { type: 'string' }
-  },
-  required: ['name', 'repo'],
+  properties: { cause: { type: 'string' }, evidence: { type: 'string' }, plan: { type: 'string' } },
+  required: ['cause', 'evidence', 'plan'],
+  additionalProperties: false
+};
+const reproSummarySchema = {
+  type: 'object',
+  properties: { reproRate: { type: 'number' }, failures: { type: 'number' }, runs: { type: 'number' }, messages: { type: 'array', items: { type: 'string' } } },
+  required: ['reproRate', 'failures', 'runs', 'messages'],
+  additionalProperties: false
+};
+const verifySummarySchema = {
+  type: 'object',
+  properties: { reproRate: { type: 'number' }, pAtOldRate: { type: 'number' }, verifyRuns: { type: 'array', items: { type: 'object' } } },
+  required: ['reproRate', 'pAtOldRate', 'verifyRuns'],
   additionalProperties: false
 };
 
@@ -478,7 +482,7 @@ function formatPercent(value: number): string {
   return `${(value * 100).toFixed(2)}%`;
 }
 
-function extractResultMessage(value: unknown): string {
+export function extractResultMessage(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value && typeof value === 'object') {
     const record = value as Record<string, unknown>;
@@ -798,37 +802,9 @@ function buildFixTools(options: FixRunnerOptions): {
         target: targetSchema,
         jobId: { type: 'string' },
         jobStateDir: { type: 'string' },
-        analyst: {
-          type: 'object',
-          properties: {
-            cause: { type: 'string' },
-            evidence: { type: 'string' },
-            plan: { type: 'string' }
-          },
-          required: ['cause', 'evidence', 'plan'],
-          additionalProperties: false
-        },
-        repro: {
-          type: 'object',
-          properties: {
-            reproRate: { type: 'number' },
-            failures: { type: 'number' },
-            runs: { type: 'number' },
-            messages: { type: 'array', items: { type: 'string' } }
-          },
-          required: ['reproRate', 'failures', 'runs', 'messages'],
-          additionalProperties: false
-        },
-        verify: {
-          type: 'object',
-          properties: {
-            reproRate: { type: 'number' },
-            pAtOldRate: { type: 'number' },
-            verifyRuns: { type: 'array', items: { type: 'object' } }
-          },
-          required: ['reproRate', 'pAtOldRate', 'verifyRuns'],
-          additionalProperties: false
-        }
+        analyst: analystResultSchema,
+        repro: reproSummarySchema,
+        verify: verifySummarySchema
       },
       required: ['workspaceDir', 'baseSha', 'testId', 'target', 'jobId', 'jobStateDir', 'analyst', 'repro', 'verify'],
       additionalProperties: false
@@ -864,37 +840,9 @@ function buildFixTools(options: FixRunnerOptions): {
     inputSchema: {
       type: 'object',
       properties: {
-        analyst: {
-          type: 'object',
-          properties: {
-            cause: { type: 'string' },
-            evidence: { type: 'string' },
-            plan: { type: 'string' }
-          },
-          required: ['cause', 'evidence', 'plan'],
-          additionalProperties: false
-        },
-        repro: {
-          type: 'object',
-          properties: {
-            reproRate: { type: 'number' },
-            failures: { type: 'number' },
-            runs: { type: 'number' },
-            messages: { type: 'array', items: { type: 'string' } }
-          },
-          required: ['reproRate', 'failures', 'runs', 'messages'],
-          additionalProperties: false
-        },
-        verify: {
-          type: 'object',
-          properties: {
-            reproRate: { type: 'number' },
-            pAtOldRate: { type: 'number' },
-            verifyRuns: { type: 'array', items: { type: 'object' } }
-          },
-          required: ['reproRate', 'pAtOldRate', 'verifyRuns'],
-          additionalProperties: false
-        },
+        analyst: analystResultSchema,
+        repro: reproSummarySchema,
+        verify: verifySummarySchema,
         publish: {
           type: 'object',
           properties: {

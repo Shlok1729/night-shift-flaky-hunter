@@ -5,7 +5,7 @@ import { type AgentWorkflowStreamEvent, type JsonValue } from '@future-agi/omega
 import { STATE_DIR, WORKSPACES_DIR, ensureDir } from '../lib/paths.js';
 import { checkpointPath, checkpointSaver, readSavedCheckpoint } from '../omega/checkpoints.js';
 import { createHuntRunner, createHuntWorkflow, type HuntTarget, type HuntTallyResult } from '../omega/hunt-workflow.js';
-import { createFixRunner, createFixWorkflow, fixWorkflowInternals, type FixJobInput, type FixJobOutcome } from '../omega/fix-workflow.js';
+import { createFixRunner, createFixWorkflow, extractResultMessage, fixWorkflowInternals, type FixJobInput, type FixJobOutcome } from '../omega/fix-workflow.js';
 import { createShiftLogger, type ShiftLogger } from './log.js';
 
 export type ShiftJobStatus = 'pending' | 'running' | 'completed' | 'failed';
@@ -73,22 +73,6 @@ function atomicWriteJson(path: string, value: unknown): void {
 
 function readJson<T>(path: string): T {
   return JSON.parse(readFileSync(path, 'utf8')) as T;
-}
-
-function extractResultMessage(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (value && typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    if (typeof record.message === 'string') return record.message;
-    if (typeof record.error === 'string') return record.error;
-    if (typeof record.reason === 'string') return record.reason;
-    try {
-      return JSON.stringify(value);
-    } catch {
-      return 'unknown error';
-    }
-  }
-  return 'unknown error';
 }
 
 function defaultTargets(): HuntTarget[] {

@@ -230,7 +230,7 @@ export function tallyRuns(args: { jobStateDir: string; runs?: Record<string, str
 }
 
 // Shared JSON schema for a hunt target, used by every tool that receives one.
-const targetSchema = {
+export const targetSchema = {
   type: 'object',
   properties: {
     name: { type: 'string' },
