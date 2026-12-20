@@ -1,9 +1,9 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { guardFixDiff, verifyTally } from './fix-workflow.js';
+import { createFixRunner, createFixWorkflow, guardFixDiff, verifyTally } from './fix-workflow.js';
 
 function initRepo(): string {
   const root = mkdtempSync(join(tmpdir(), 'night-shift-fix-workflow-'));
@@ -40,6 +40,70 @@ describe('fix workflow helpers', () => {
     writeFileSync(join(extraRoot, testFile), 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("ok", () => {\n  assert.equal(1, 2);\n});\n');
     writeFileSync(join(extraRoot, otherFile), 'export const x = 2;\n');
     expect(guardFixDiff({ workspaceDir: extraRoot, testFile })).toEqual({ ok: false, reason: 'diff must touch only the target test file' });
+  });
+
+  it('checks against the base commit even when the fixer commits, and rejects fewer assertions', () => {
+    const testFile = 'sample.test.js';
+    const root = initRepo();
+    writeFileSync(join(root, testFile), 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("ok", () => {\n  assert.equal(1, 1);\n  assert.ok(true);\n});\n');
+    execFileSync('git', ['add', testFile], { cwd: root, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'baseline'], { cwd: root, stdio: 'pipe' });
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+    expect(guardFixDiff({ workspaceDir: root, testFile, baseSha })).toEqual({ ok: false, reason: 'the fixer changed nothing' });
+
+    // A fixer that deletes an assertion and commits it must still be caught.
+    writeFileSync(join(root, testFile), 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("ok", () => {\n  assert.equal(1, 1);\n});\n');
+    execFileSync('git', ['commit', '-am', 'fixer commit'], { cwd: root, stdio: 'pipe' });
+    expect(guardFixDiff({ workspaceDir: root, testFile, baseSha })).toEqual({ ok: false, reason: 'diff removes an assertion' });
+
+    // Rewriting an assertion (same count) is allowed.
+    writeFileSync(join(root, testFile), 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("ok", () => {\n  assert.equal(1, 1);\n  assert.ok(1 === 1);\n});\n');
+    expect(guardFixDiff({ workspaceDir: root, testFile, baseSha })).toEqual({ ok: true });
+  });
+
+  it('runs the fix workflow end to end on the flaky sample fixture', async () => {
+    const previousReproRuns = process.env.REPRO_RUNS;
+    const previousVerifyRuns = process.env.VERIFY_RUNS;
+    process.env.REPRO_RUNS = '4';
+    process.env.VERIFY_RUNS = '3';
+    try {
+      const root = mkdtempSync(join(tmpdir(), 'night-shift-fix-workflow-fixture-'));
+      const jobStateDir = join(root, 'state', 'jobs', 'fix-fixture');
+      const input = {
+        jobId: 'fixture',
+        target: { name: 'fixture', repo: 'local', testGlobs: ['*.test.mjs'] },
+        testId: 'flaky.test.mjs::randomly failing test',
+        baselineFailing: [],
+        jobStateDir,
+        workspaceRoot: join(root, 'workspaces')
+      };
+      const workflow = createFixWorkflow(input);
+      const runner = createFixRunner({
+        model: {
+          id: 'fake-model',
+          supports: ['text'],
+          billing: 'free',
+          async generate() {
+            return { content: '{"cause":"randomness","evidence":"x","plan":"y"}' };
+          }
+        },
+        fixer: async ({ workspaceDir }) => {
+          const path = join(workspaceDir, 'flaky.test.mjs');
+          const original = readFileSync(path, 'utf8');
+          writeFileSync(path, original.replace('shouldFail(process.env.FLAKY_SAMPLE_SEED)', 'false'));
+        }
+      });
+      const run = await runner.run(workflow, { input });
+      expect(run.status).toBe('succeeded');
+      expect(run.output).toMatchObject({ outcome: 'verified', cause: 'randomness', evidence: 'x', plan: 'y' });
+      expect(readFileSync(join(jobStateDir, 'fixer-prompt.md'), 'utf8')).toContain('Test id: flaky.test.mjs::randomly failing test');
+      expect(readFileSync(join(root, 'workspaces', 'fix-fixture', 'flaky.test.mjs'), 'utf8')).toContain('if (false)');
+      expect(readdirSync(join(jobStateDir, 'repro'))).toHaveLength(4);
+      expect(readdirSync(join(jobStateDir, 'verify'))).toHaveLength(3);
+    } finally {
+      process.env.REPRO_RUNS = previousReproRuns;
+      process.env.VERIFY_RUNS = previousVerifyRuns;
+    }
   });
 
   it('computes verify tally from reproduce and verify run history', () => {

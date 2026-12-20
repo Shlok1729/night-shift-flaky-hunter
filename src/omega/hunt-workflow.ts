@@ -68,7 +68,7 @@ function requireBinary(name: 'git' | 'npm', binary: string | undefined): string 
   throw new Error(`Unable to find fixed ${name} binary`);
 }
 
-function createFixedEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+export function createFixedEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const { PATH: _ignoredPath, ...baseEnv } = process.env;
   return { ...baseEnv, ...extra, PATH: fixedPath };
 }
@@ -130,15 +130,23 @@ function runSetupCommands(target: HuntTarget, workspaceDir: string): void {
   }
 }
 
+export function prepareWorkspace(target: HuntTarget, workspaceDir: string): void {
+  copyTarget(target, workspaceDir);
+  installDependencies(workspaceDir);
+  runSetupCommands(target, workspaceDir);
+  writeReporter(workspaceDir);
+}
+
 function runTimeoutMs(): number {
   const value = Number(process.env.RUN_TIMEOUT_MS ?? '600000');
   return Number.isFinite(value) && value > 0 ? value : 600000;
 }
 
-function runNodeTest(workspaceDir: string, rerunIndex: number, testArgs: string[], testGlobs: string[], jobStateDir: string, nodeOptions?: string): SuiteRunResult {
+function runNodeTest(workspaceDir: string, rerunIndex: number, testArgs: string[], testGlobs: string[], runsDir: string, nodeOptions?: string): SuiteRunResult {
+  ensureDir(runsDir);
   // NODE_OPTIONS reaches the per-file child processes that node --test spawns; CLI flags do not.
   const env = createFixedEnv({ FLAKY_SAMPLE_SEED: String(rerunIndex), ...(nodeOptions ? { NODE_OPTIONS: nodeOptions } : {}) });
-  const args = ['--test', ...testArgs, '--test-reporter=./.omega-json-reporter.mjs', ...testGlobs];
+  const args = ['--test', ...testArgs, `--test-reporter=./${reportFile}`, ...testGlobs];
   // A hung test file (open socket, 0% CPU) never ends on its own; --test-timeout only covers single tests.
   // SIGTERM makes node --test stop its per-file children and still report the cancelled tests as failures.
   const result = spawnSync(process.execPath, args, { cwd: workspaceDir, encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024, timeout: runTimeoutMs(), killSignal: 'SIGTERM' });
@@ -160,8 +168,12 @@ function runNodeTest(workspaceDir: string, rerunIndex: number, testArgs: string[
     }
   }
   const record = { rerunIndex, passed, failed, total: passed + failed, failedTests, ...(timedOut ? { timedOut: true } : {}) };
-  writeFileSync(join(jobStateDir, 'runs', `rerun_${String(rerunIndex).padStart(3, '0')}.json`), `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+  writeFileSync(join(runsDir, `rerun_${String(rerunIndex).padStart(3, '0')}.json`), `${JSON.stringify(record, null, 2)}\n`, 'utf8');
   return record;
+}
+
+export function runSuiteOnce(args: { target: HuntTarget; workspaceDir: string; runsDir: string; runIndex: number }): SuiteRunResult {
+  return runNodeTest(args.workspaceDir, args.runIndex, args.target.testArgs ?? [], args.target.testGlobs ?? [], args.runsDir, args.target.nodeOptions);
 }
 
 function runSuite(args: { target: HuntTarget; workspaceRoot: string; executionLogPath: string; jobStateDir: string; rerunIndex: number; }): SuiteRunResult {
@@ -179,7 +191,7 @@ function runSuite(args: { target: HuntTarget; workspaceRoot: string; executionLo
   if (!alreadyExecuted) {
     appendJsonLine(args.executionLogPath, { timestamp: new Date().toISOString(), target: args.target.name, rerunIndex: args.rerunIndex });
   }
-  return runNodeTest(workspaceDir, args.rerunIndex, args.target.testArgs ?? [], args.target.testGlobs ?? [], args.jobStateDir, args.target.nodeOptions);
+  return runNodeTest(workspaceDir, args.rerunIndex, args.target.testArgs ?? [], args.target.testGlobs ?? [], join(args.jobStateDir, 'runs'), args.target.nodeOptions);
 }
 
 function readRunFile(path: string): SuiteRunResult {
@@ -255,11 +267,9 @@ const scoutTool = tool({
     const executionLogPath = input.executionLogPath as string;
     const jobStateDir = input.jobStateDir as string;
     const workspaceDir = workspaceDirFor(typed, workspaceRoot);
-    copyTarget(typed, workspaceDir);
-    installDependencies(workspaceDir);
-    runSetupCommands(typed, workspaceDir);
+    prepareWorkspace(typed, workspaceDir);
     const initial = runSuite({ target: typed, workspaceRoot, executionLogPath, jobStateDir, rerunIndex: 0 });
-    return { workspaceDir, initial } as unknown as JsonValue;
+    return { workspaceDir, initial, framework: detectFramework(workspaceDir) } as unknown as JsonValue;
   }
 });
 
