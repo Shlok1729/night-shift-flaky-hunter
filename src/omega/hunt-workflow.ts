@@ -142,6 +142,17 @@ function runTimeoutMs(): number {
   return Number.isFinite(value) && value > 0 ? value : 600000;
 }
 
+const groupLauncher = '/usr/bin/perl';
+
+function killProcessGroup(pid: number | undefined): void {
+  if (pid === undefined || pid <= 0) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    // No process left in the group: the normal case.
+  }
+}
+
 function runNodeTest(workspaceDir: string, rerunIndex: number, testArgs: string[], testGlobs: string[], runsDir: string, nodeOptions?: string): SuiteRunResult {
   ensureDir(runsDir);
   // NODE_OPTIONS reaches the per-file child processes that node --test spawns; CLI flags do not.
@@ -149,7 +160,13 @@ function runNodeTest(workspaceDir: string, rerunIndex: number, testArgs: string[
   const args = ['--test', ...testArgs, `--test-reporter=./${reportFile}`, ...testGlobs];
   // A hung test file (open socket, 0% CPU) never ends on its own; --test-timeout only covers single tests.
   // SIGTERM makes node --test stop its per-file children and still report the cancelled tests as failures.
-  const result = spawnSync(process.execPath, args, { cwd: workspaceDir, encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024, timeout: runTimeoutMs(), killSignal: 'SIGTERM' });
+  // The suite runs in its own process group (perl setpgrp, then exec node), so after the run every
+  // leftover per-file test process can be killed with the group. A real shift froze the machine when
+  // such leftovers piled up across timed-out runs.
+  const command = existsSync(groupLauncher) ? groupLauncher : process.execPath;
+  const commandArgs = command === groupLauncher ? ['-e', 'setpgrp(0, 0); exec @ARGV or die', process.execPath, ...args] : args;
+  const result = spawnSync(command, commandArgs, { cwd: workspaceDir, encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024, timeout: runTimeoutMs(), killSignal: 'SIGTERM' });
+  killProcessGroup(command === groupLauncher ? result.pid : undefined);
   const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
   if (result.error && !timedOut) throw result.error;
   const failedTests: Array<{ id: string; message: string }> = [];

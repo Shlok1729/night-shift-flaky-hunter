@@ -1,7 +1,5 @@
-import { describeShiftState, readShiftState } from '../shift/supervisor.js';
+import { writeMorningReport } from '../report/morning-report.js';
 
-const state = readShiftState();
-console.log(describeShiftState(state));
-if (state !== null) {
-  console.log(`log: runs/${state.shiftId}/log.md`);
-}
+const { markdownPath, htmlPath } = writeMorningReport(process.cwd());
+console.log(`morning report: ${markdownPath}`);
+console.log(`html: ${htmlPath}`);

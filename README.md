@@ -1,97 +1,108 @@
 # Night Shift: Flaky Test Hunter
 
-Overnight AI agents built on Omega to find flaky tests, repair them safely with Tirion, verify the fix, and leave an honest morning report.
+Agents that work while you sleep. Night Shift reruns real open-source test suites for hours to
+catch **flaky tests** (tests that sometimes pass and sometimes fail with no code change), asks
+**Tirion** to fix them, proves the fix with repeated runs, opens a pull request on a fork, and waits
+for the **SonarQube** quality gate. In the morning it leaves an honest report of what it found, what
+it fixed, and what went wrong.
 
-## What it does
+Built for the Night Shift hackathon (WeMakeDevs × Sonar × Future AGI) with **Tirion** as the coding
+agent and **Omega** as the agent runtime.
 
-Night Shift runs a small crew:
-
-- **Scout** clones a target, detects the test framework, and records the baseline.
-- **Hunter** reruns the suite many times and checkpoints after every rerun.
-- **Analyst** classifies the flake and decides whether an automatic fix is safe.
-- **Fixer** hands a brief to Tirion in a constrained workspace.
-- **Verifier** re-runs the repaired test, checks the full suite, and only marks the PR ready when the Sonar gate is green.
-- **Reporter** writes the markdown and single-file HTML morning report.
-
-## Architecture
+## How a shift works
 
 ```mermaid
 flowchart LR
-  A[targets.json] --> B[Supervisor]
-  B --> C[Scout]
-  C --> D[Hunter]
-  D --> E[Analyst]
-  E --> F[Fixer]
-  F --> G[Verifier]
-  G --> H[Reporter]
-  H --> I[runs/<run-id>/morning-report.md]
-  H --> J[runs/<run-id>/morning-report.html]
-  D --> K[state/checkpoint.json]
-  G --> K
+  T[targets.json] --> S[Supervisor<br/>state/shift.json]
+  S --> H[Hunt workflow<br/>Omega]
+  H -->|flaky test + evidence| F[Fix workflow<br/>Omega]
+  F --> A[Analyst agent<br/>Gemini → Groq → OpenAI]
+  A --> X[Fixer: Tirion headless<br/>Omega subagent]
+  X --> G[Guard]
+  G --> V[Verify ×30]
+  V --> P[PR on our fork]
+  P --> Q[SonarQube PR gate]
+  Q --> R[Morning report]
 ```
 
-## Project layout
+1. **Hunt** (`src/omega/hunt-workflow.ts`): an Omega workflow clones a target (our forks of
+   [undici](https://github.com/Shlok1729/undici) and [pino](https://github.com/Shlok1729/pino)),
+   installs it, and runs the full suite again and again, one workflow step per run. Each run's
+   results go to `state/jobs/<job>/runs/`. A test that failed in some runs and passed in others is
+   flaky; a test that failed in every run is an environment problem and is left alone.
+2. **Fix** (`src/omega/fix-workflow.ts`), one Omega workflow per flaky test:
+   - **Analyst**: an Omega agent (model chain Gemini Flash Lite → Groq → OpenAI, rate limited)
+     reads the test and the real failure messages and returns a cause, evidence and a plan. It has
+     no tools: it can only answer.
+   - **Fixer**: Omega's `CommandSubagentRunner` launches **Tirion headless**
+     (`tirion --prompt … --access workspace --prompt-permission-mode fail-on-ask --max-model-requests 12`)
+     in the cloned workspace, walking a chain of free Gemini models if one is out of quota.
+   - **Guard**: the change must touch only the flaky test's file, add no `skip`/`only`/`todo`, and
+     not reduce the number of assertions. It diffs against the commit recorded before Tirion ran,
+     so a fixer that commits its own change cannot hide it.
+   - **Verify**: 30 more full-suite runs. The flaky test must not fail once, and no other test in
+     the edited file may start failing. The report shows the chance that 30 clean runs happened by
+     luck at the old failure rate.
+   - **Publish**: a branch and PR on our **fork** only (checked with the GitHub API), then the
+     SonarQube Cloud PR gate is polled. `OK` → merge-ready, `ERROR` → blocked. **Nothing is ever
+     merged by the agent.**
+3. **Supervisor** (`src/shift/supervisor.ts`): runs hunts and fixes until the shift deadline, then
+   deeper hunt rounds (12 → 24 → 48 → 96 runs). Every workflow step is checkpointed; after a crash
+   (`kill -9`) the next start resumes at the interrupted step, and finished steps are not run again.
+   A failed job is logged and the shift moves on. A suite run that hangs is stopped after 5 minutes.
+4. **Report** (`src/report/morning-report.ts`): `npm run report` turns the state and log into
+   `runs/<shift>/morning-report.md` and a single-file HTML page. Every number comes from the run
+   files.
 
-- `src/core/` — state, logging, analysis, reporting, and workflow helpers
-- `src/cli/` — command entry points
-- `state/` — checkpointed run state
-- `runs/` — JSONL logs and reports
-- `workspaces/` — cloned target repos and local fixtures
-
-## Setup
-
-1. Install Node 22+.
-2. Copy `.env.example` to `.env` and fill in what you need.
-3. Install dependencies:
+## Run it
 
 ```bash
 npm install
+cp .env.example .env          # add GEMINI_API_KEY (free), optionally GROQ_API_KEY, OPENAI_API_KEY
+npm test                      # unit tests, the crash-resume test, a hang test, the fix workflow offline
+npm run shift                 # the shift (SHIFT_HOURS=6.5); safe to kill and start again
+npm run status                # queue and current step
+npm run report                # morning report for the current shift
 ```
 
-## Scripts
+Requires Node 24, the `tirion` CLI (with a `google` provider profile), and `gh` logged in for PRs.
+Settings live in `.env.example` (reruns, fix budget, timeouts, fixer model chain).
 
-- `npm run shift` — start or resume a shift run
-- `npm run status` — show the current state snapshot
-- `npm run report` — generate a morning report
-- `npm test` — run Vitest
-- `npm run lint` — typecheck the project
+## Results
 
-## Environment variables
+Shift logs, reports and facts are in [`runs/`](runs/):
 
-- `GEMINI_API_KEY`
-- `SONAR_PROJECT_KEY_PREFIX`
-- `SHIFT_HOURS`
-- `RERUNS`
-- `MAX_FIXES`
-- `SONAR_TOKEN` — optional Bearer token for SonarCloud
+- `runs/shift-9fd6062f-…/`: the first attempt (Dec 21). 300 full-suite runs, 0 flaky tests, and it
+  ended after 2 h 12 min on Omega's default 64-superstep limit. Kept, with a README, because it is
+  what happened.
+- `runs/shift-757b7e50-…/`: the full shift (Dec 23), with its morning report.
 
-## Morning report
+## What went wrong along the way (and is fixed)
 
-The report is written in two forms under `runs/<run-id>/`:
+Real runs found real problems; each one is in the git history, two with evidence in
+[`docs/evidence/`](docs/evidence/):
 
-- `morning-report.md`
-- `morning-report.html`
+- Tirion "fixed" a seeded flaky test by adding an early `return` before the failing assertion.
+  The guard rejected it. ([evidence](docs/evidence/2026-12-20-guard-rejects-cheating-fix))
+- The analyst agent, defined without a `tools` key, was offered every workflow tool and called
+  prepare and fixer on its own. Nothing was pushed; it now has `tools: []` and PRs require a fork.
+  ([evidence](docs/evidence/2026-12-20-analyst-had-tool-access))
+- 1,811 undici results overflowed `spawnSync`'s 1 MB buffer; a test file hung for 33 minutes;
+  `--expose-gc` did not reach Node's per-file test processes; SonarCloud ran out of memory on the
+  whole undici repo. All fixed; see the commits.
+- On a quiet machine undici and pino showed no flaky test in 300 runs. Their flakes appear under
+  contention, so targets run with `--test-concurrency=30` (CI-like), and verify uses the same setting.
 
-The HTML version is a single self-contained file with inline CSS, no external JS, dark theme, and sections for:
+## How it was built
 
-1. Needs you
-2. Headline numbers
-3. Flaky-test table
-4. Timeline
-5. What went wrong
-6. Cost
+- **Tirion** wrote the agent code from the prompts in [`docs/tirion-prompts/`](docs/tirion-prompts/);
+  all eight sessions are exported in [`docs/tirion-sessions/`](docs/tirion-sessions/) (HTML).
+  Tirion's savings features cut the billed cost by 62.77% (`tirion savings`).
+- **Claude Code** wrote the prompts, reviewed every Tirion session against them, ran the real
+  rehearsals, and fixed what those runs exposed (commits say which).
+- **SonarQube Cloud** checks every push to `main`; the gate has stayed green after each fix.
+  Forks are analyzed too (undici scoped to `lib/` and top-level tests to fit automatic analysis).
 
-## Pull-the-plug test
+## License
 
-Night Shift is designed to survive a kill and resume without repeating finished work.
-
-A quick local check:
-
-1. Start a shift.
-2. Kill the process during the hunt.
-3. Start it again.
-4. Confirm the run resumes from the saved checkpoint and the completed reruns are not repeated.
-
-## Notes
-
-This repo currently contains the core scaffolding, checkpointing, fixture tests, report rendering, and the first pass of the supervision pipeline. The remaining work is the live Omega/Tirion/GitHub/Sonar integration around those helpers.
+MIT

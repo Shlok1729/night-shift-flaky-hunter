@@ -1,5 +1,0 @@
-- [completed] Inspect existing shift/core code, CLI entrypoints, and fixtures
-- [in_progress] Replace home-made orchestration with Omega-backed modules and remove obsolete files
-- [pending] Add checkpointing, hunt workflow, supervisor, logging, and CLI wiring
-- [pending] Add/adjust tests for flaky hunt and crash-resume behavior
-- [pending] Run lint and tests, then summarize files added/removed and crash test instructions

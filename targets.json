@@ -12,7 +12,7 @@
     ],
     "nodeOptions": "--expose-gc",
     "testArgs": [
-      "--test-concurrency=30",
+      "--test-concurrency=16",
       "--test-timeout=180000"
     ],
     "testGlobs": [
@@ -32,7 +32,7 @@
       ]
     ],
     "testArgs": [
-      "--test-concurrency=30"
+      "--test-concurrency=16"
     ],
     "testGlobs": [
       "test/*.test.js",
