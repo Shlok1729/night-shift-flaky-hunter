@@ -973,7 +973,8 @@ export function createFixRunner(options: FixRunnerOptions = {}) {
   tools.register(fixTools.summary);
   const providers = new ProviderRegistry().register(model);
   const runtime = new OmegaRuntime({ tools, providers });
-  return new AgentWorkflowRunner({ runtime, ...(options.onEvent ? { onEvent: options.onEvent } : {}) });
+  // One superstep per step; a 100-rerun hunt needs more than Omega's default of 64.
+  return new AgentWorkflowRunner({ runtime, maxSupersteps: 1000, ...(options.onEvent ? { onEvent: options.onEvent } : {}) });
 }
 
 export function fixWorkflowTools(options: FixRunnerOptions = {}) {

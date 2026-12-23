@@ -198,7 +198,7 @@ function updateFixBudget(state: ShiftState, logger: ShiftLogger): void {
 function ensureHuntRound(state: ShiftState, logger: ShiftLogger): void {
   const currentDepth = state.huntDepth;
   const currentJobs = state.queue.filter((job): job is HuntShiftJob => job.kind === 'hunt' && job.depth === currentDepth);
-  if (currentJobs.length === 0 || currentJobs.some((job) => job.status !== 'completed')) return;
+  if (currentJobs.length === 0 || currentJobs.some((job) => job.status !== 'completed' && job.status !== 'failed')) return;
   if (Date.now() >= Date.parse(state.deadlineAt)) return;
   const nextDepth = currentDepth + 1;
   const cap = Number.isFinite(defaults.maxReruns) && defaults.maxReruns > 0 ? defaults.maxReruns : 100;

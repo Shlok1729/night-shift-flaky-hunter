@@ -1,0 +1,249 @@
+{
+  "shiftId": "shift-9fd6062f-67f4-486f-af6c-c849ebd2ed45",
+  "startedAt": "2026-12-21T11:14:28.018Z",
+  "deadlineAt": "2026-12-21T17:44:28.017Z",
+  "baseReruns": 12,
+  "huntDepth": 4,
+  "queue": [
+    {
+      "id": "hunt-undici-d1",
+      "kind": "hunt",
+      "target": {
+        "name": "undici",
+        "repo": "https://github.com/Shlok1729/undici",
+        "branch": "main",
+        "setup": [
+          [
+            "npm",
+            "run",
+            "generate-pem"
+          ]
+        ],
+        "testArgs": [
+          "--test-timeout=180000"
+        ],
+        "testGlobs": [
+          "test/*.js"
+        ],
+        "sonarKey": "Shlok1729_undici",
+        "nodeOptions": "--expose-gc"
+      },
+      "status": "completed",
+      "depth": 1,
+      "reruns": 12,
+      "flakyTests": [],
+      "alwaysFailing": [],
+      "currentStep": "finished",
+      "flakyEvidence": {}
+    },
+    {
+      "id": "hunt-pino-d1",
+      "kind": "hunt",
+      "target": {
+        "name": "pino",
+        "repo": "https://github.com/Shlok1729/pino",
+        "branch": "main",
+        "setup": [
+          [
+            "npm",
+            "run",
+            "transpile"
+          ]
+        ],
+        "testArgs": [],
+        "testGlobs": [
+          "test/*.test.js",
+          "test/transport/*.test.js"
+        ],
+        "sonarKey": "Shlok1729_pino"
+      },
+      "status": "completed",
+      "depth": 1,
+      "reruns": 12,
+      "flakyTests": [],
+      "alwaysFailing": [],
+      "currentStep": "finished",
+      "flakyEvidence": {}
+    },
+    {
+      "id": "hunt-undici-d2",
+      "kind": "hunt",
+      "target": {
+        "name": "undici",
+        "repo": "https://github.com/Shlok1729/undici",
+        "branch": "main",
+        "setup": [
+          [
+            "npm",
+            "run",
+            "generate-pem"
+          ]
+        ],
+        "testArgs": [
+          "--test-timeout=180000"
+        ],
+        "testGlobs": [
+          "test/*.js"
+        ],
+        "sonarKey": "Shlok1729_undici",
+        "nodeOptions": "--expose-gc"
+      },
+      "status": "completed",
+      "depth": 2,
+      "reruns": 24,
+      "flakyTests": [],
+      "alwaysFailing": [],
+      "currentStep": "finished",
+      "flakyEvidence": {}
+    },
+    {
+      "id": "hunt-pino-d2",
+      "kind": "hunt",
+      "target": {
+        "name": "pino",
+        "repo": "https://github.com/Shlok1729/pino",
+        "branch": "main",
+        "setup": [
+          [
+            "npm",
+            "run",
+            "transpile"
+          ]
+        ],
+        "testArgs": [],
+        "testGlobs": [
+          "test/*.test.js",
+          "test/transport/*.test.js"
+        ],
+        "sonarKey": "Shlok1729_pino"
+      },
+      "status": "completed",
+      "depth": 2,
+      "reruns": 24,
+      "flakyTests": [],
+      "alwaysFailing": [],
+      "currentStep": "finished",
+      "flakyEvidence": {}
+    },
+    {
+      "id": "hunt-undici-d3",
+      "kind": "hunt",
+      "target": {
+        "name": "undici",
+        "repo": "https://github.com/Shlok1729/undici",
+        "branch": "main",
+        "setup": [
+          [
+            "npm",
+            "run",
+            "generate-pem"
+          ]
+        ],
+        "testArgs": [
+          "--test-timeout=180000"
+        ],
+        "testGlobs": [
+          "test/*.js"
+        ],
+        "sonarKey": "Shlok1729_undici",
+        "nodeOptions": "--expose-gc"
+      },
+      "status": "completed",
+      "depth": 3,
+      "reruns": 48,
+      "flakyTests": [],
+      "alwaysFailing": [],
+      "currentStep": "finished",
+      "flakyEvidence": {}
+    },
+    {
+      "id": "hunt-pino-d3",
+      "kind": "hunt",
+      "target": {
+        "name": "pino",
+        "repo": "https://github.com/Shlok1729/pino",
+        "branch": "main",
+        "setup": [
+          [
+            "npm",
+            "run",
+            "transpile"
+          ]
+        ],
+        "testArgs": [],
+        "testGlobs": [
+          "test/*.test.js",
+          "test/transport/*.test.js"
+        ],
+        "sonarKey": "Shlok1729_pino"
+      },
+      "status": "completed",
+      "depth": 3,
+      "reruns": 48,
+      "flakyTests": [],
+      "alwaysFailing": [],
+      "currentStep": "finished",
+      "flakyEvidence": {}
+    },
+    {
+      "id": "hunt-undici-d4",
+      "kind": "hunt",
+      "target": {
+        "name": "undici",
+        "repo": "https://github.com/Shlok1729/undici",
+        "branch": "main",
+        "setup": [
+          [
+            "npm",
+            "run",
+            "generate-pem"
+          ]
+        ],
+        "testArgs": [
+          "--test-timeout=180000"
+        ],
+        "testGlobs": [
+          "test/*.js"
+        ],
+        "sonarKey": "Shlok1729_undici",
+        "nodeOptions": "--expose-gc"
+      },
+      "status": "failed",
+      "depth": 4,
+      "reruns": 96,
+      "flakyTests": [],
+      "alwaysFailing": [],
+      "currentStep": "rerun_063",
+      "error": "hunt job hunt-undici-d4 failed: {\"error\":\"Workflow exceeded max supersteps: 64\"}"
+    },
+    {
+      "id": "hunt-pino-d4",
+      "kind": "hunt",
+      "target": {
+        "name": "pino",
+        "repo": "https://github.com/Shlok1729/pino",
+        "branch": "main",
+        "setup": [
+          [
+            "npm",
+            "run",
+            "transpile"
+          ]
+        ],
+        "testArgs": [],
+        "testGlobs": [
+          "test/*.test.js",
+          "test/transport/*.test.js"
+        ],
+        "sonarKey": "Shlok1729_pino"
+      },
+      "status": "failed",
+      "depth": 4,
+      "reruns": 96,
+      "flakyTests": [],
+      "alwaysFailing": [],
+      "currentStep": "rerun_063",
+      "error": "hunt job hunt-pino-d4 failed: {\"error\":\"Workflow exceeded max supersteps: 64\"}"
+    }
+  ]
+}

@@ -1,10 +1,43 @@
 [
-  { "name": "undici", "repo": "https://github.com/Shlok1729/undici", "branch": "main",
-    "setup": [["npm", "run", "generate-pem"]],
-    "nodeOptions": "--expose-gc", "testArgs": ["--test-timeout=180000"], "testGlobs": ["test/*.js"],
-    "sonarKey": "Shlok1729_undici" },
-  { "name": "pino", "repo": "https://github.com/Shlok1729/pino", "branch": "main",
-    "setup": [["npm", "run", "transpile"]],
-    "testArgs": [], "testGlobs": ["test/*.test.js", "test/transport/*.test.js"],
-    "sonarKey": "Shlok1729_pino" }
+  {
+    "name": "undici",
+    "repo": "https://github.com/Shlok1729/undici",
+    "branch": "main",
+    "setup": [
+      [
+        "npm",
+        "run",
+        "generate-pem"
+      ]
+    ],
+    "nodeOptions": "--expose-gc",
+    "testArgs": [
+      "--test-concurrency=30",
+      "--test-timeout=180000"
+    ],
+    "testGlobs": [
+      "test/*.js"
+    ],
+    "sonarKey": "Shlok1729_undici"
+  },
+  {
+    "name": "pino",
+    "repo": "https://github.com/Shlok1729/pino",
+    "branch": "main",
+    "setup": [
+      [
+        "npm",
+        "run",
+        "transpile"
+      ]
+    ],
+    "testArgs": [
+      "--test-concurrency=30"
+    ],
+    "testGlobs": [
+      "test/*.test.js",
+      "test/transport/*.test.js"
+    ],
+    "sonarKey": "Shlok1729_pino"
+  }
 ]

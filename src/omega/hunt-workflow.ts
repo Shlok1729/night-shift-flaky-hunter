@@ -335,5 +335,6 @@ export function createHuntRunner(options: { onEvent?: AgentWorkflowStreamEventHa
   tools.register(rerunTool);
   tools.register(tallyTool);
   const runtime = new OmegaRuntime({ tools });
-  return new AgentWorkflowRunner({ runtime, ...(options.onEvent ? { onEvent: options.onEvent } : {}) });
+  // One superstep per step; a 100-rerun hunt needs more than Omega's default of 64.
+  return new AgentWorkflowRunner({ runtime, maxSupersteps: 1000, ...(options.onEvent ? { onEvent: options.onEvent } : {}) });
 }
