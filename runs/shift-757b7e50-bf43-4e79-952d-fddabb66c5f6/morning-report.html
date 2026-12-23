@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Night Shift morning report</title><style>body{font:16px/1.55 system-ui,sans-serif;max-width:920px;margin:40px auto;padding:0 20px;color:#1d2433;background:#fbfaf7}h1{font-size:30px}h2{margin-top:36px;border-bottom:1px solid #ddd;padding-bottom:4px}.lead{font-size:19px;background:#eef2ff;border-left:4px solid #4f46e5;padding:12px 16px}table{border-collapse:collapse;width:100%;font-size:14px}th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}th{background:#f1f1ee}code{background:#f1f1ee;padding:1px 4px;border-radius:3px;font-size:13px}li{margin:4px 0}</style></head><body>
+<h1>Night Shift morning report</h1>
+<p>Shift <code>shift-757b7e50-bf43-4e79-952d-fddabb66c5f6</code>, 2026-12-23T06:16:58.586Z to 2026-12-23T13:10:31.674Z (UTC).</p>
+<p class="lead">While you were away, Night Shift ran 865 full test suites (1,078,963 test executions) in 6.9 hours, caught 3 flaky tests, and opened 2 pull requests.</p>
+<h2>What the hunters found</h2>
+<h3>undici</h3>
+<p>479 full runs of 1811 tests, 7 stopped by the 5-minute run limit.</p>
+<table><tr><th>Test</th><th>Failed</th><th>Rate</th><th>What it said</th></tr><tr><td><code>test/cancel-unused-connect.js::h1, connectTimeout undefined: a connection attempt whose only request was aborted is destroyed</code></td><td>3 of 479</td><td>0.6%</td><td>still pending after 2000ms</td></tr><tr><td><code>test/https.js::https get with tls opts ip</code></td><td>1 of 479</td><td>0.2%</td><td>test timed out after 180000ms</td></tr></table>
+<h3>pino</h3>
+<p>386 full runs of 555 tests.</p>
+<table><tr><th>Test</th><th>Failed</th><th>Rate</th><th>What it said</th></tr><tr><td><code>test/transport/sync-true.test.js::thread-stream sync true should log synchronously</code></td><td>2 of 386</td><td>0.5%</td><td>2 == 6</td></tr></table>
+<h2>What the fixers did</h2>
+<h3><code>test/https.js::https get with tls opts ip</code></h3>
+<p><strong>Result:</strong> fixed and verified, PR open, the shift got no SonarQube verdict.</p>
+<p><strong>Analyst's diagnosis:</strong> network. The test timed out after 180000ms while connecting to a locally bound HTTPS server using an IP address (127.0.0.1) with TLS options, which can occasionally experience loopback connection stalls or port binding delays under heavy concurrent test loads.</p>
+<p><strong>Failure rate in the hunt round that caught it:</strong> 1.0%.</p>
+<p><strong>Chance the verify runs were clean by luck:</strong> 73.3%.</p>
+<p><strong>Why it stopped:</strong> sonar status 404 (the shift asked before SonarCloud had analyzed the PR)</p>
+<p><strong>SonarQube gate on the PR, checked when this report was written (2026-12-23T14:28:58.804Z):</strong> OK</p>
+<p><strong>Pull request:</strong> <a href="https://github.com/Shlok1729/undici/pull/1">https://github.com/Shlok1729/undici/pull/1</a></p>
+<h3><code>test/transport/sync-true.test.js::thread-stream sync true should log synchronously</code></h3>
+<p><strong>Result:</strong> fixed and verified, PR open, the shift got no SonarQube verdict.</p>
+<p><strong>Analyst's diagnosis:</strong> timing. The test writes 6 log messages synchronously using pino with a thread-stream transport, then immediately enters a tight <code>while</code> loop reading the destination file from disk. The assertion <code>assert.equal(flushData.length, 6)</code> fails with <code>2 == 6</code>, indicating that the loop broke out early when only 2 out of the 6 log lines had been flushed to disk because file I/O and worker thread writes are asynchronous or batched at the OS level.</p>
+<p><strong>Failure rate in the hunt round that caught it:</strong> 1.0%.</p>
+<p><strong>Chance the verify runs were clean by luck:</strong> 74.2%.</p>
+<p><strong>Why it stopped:</strong> sonar status 404 (the shift asked before SonarCloud had analyzed the PR)</p>
+<p><strong>SonarQube gate on the PR, checked when this report was written (2026-12-23T14:28:59.404Z):</strong> OK</p>
+<p><strong>Pull request:</strong> <a href="https://github.com/Shlok1729/pino/pull/1">https://github.com/Shlok1729/pino/pull/1</a></p>
+<h2>Bumps in the night</h2>
+<li>Restarted after an interruption: 2026-12-23T06:41:33.378Z resumed job hunt-undici-d1 at step rerun_007 (the interrupted step ran again; finished steps did not).</li>
+<li>Job <code>hunt-undici-d1</code> failed: The workflow graph changed since this checkpoint was written. Resume with allowGraphChange: true to run it under the new graph.</li>
+<h2>Ground rules this shift kept</h2>
+<li>Pull requests only on our own forks, never upstream; nothing was merged by the agent.</li>
+<li>Any fix is made by Tirion (headless), launched by Omega, and must pass a guard: only the flaky test's file, no skips, no deleted assertions.</li>
+<li>Every number above comes from the run files in <code>state/jobs/</code> and the log in this folder.</li>
+</body></html>

@@ -28,6 +28,8 @@ export interface FixFact {
   status: string;
   outcome?: FixJobOutcome;
   error?: string;
+  sonarKey?: string;
+  sonarNow?: { status: string; checkedAt: string };
 }
 
 export interface ShiftFacts {
@@ -88,7 +90,7 @@ export function targetFact(name: string, runs: Array<SuiteRunResult & { timedOut
 }
 
 function fixFact(job: Extract<ShiftJob, { kind: 'fix' }>): FixFact {
-  return { jobId: job.id, target: job.target.name, test: job.test, status: job.status, ...(job.outcome ? { outcome: job.outcome } : {}), ...(job.error ? { error: job.error } : {}) };
+  return { jobId: job.id, target: job.target.name, test: job.test, status: job.status, ...(job.outcome ? { outcome: job.outcome } : {}), ...(job.error ? { error: job.error } : {}), ...(job.target.sonarKey ? { sonarKey: job.target.sonarKey } : {}) };
 }
 
 export function collectShiftFacts(root: string): ShiftFacts {
@@ -114,7 +116,7 @@ export function collectShiftFacts(root: string): ShiftFacts {
 const outcomeWords: Record<string, string> = {
   'merge-ready': 'fixed, verified, PR open, SonarQube gate passed (not merged: a human decides)',
   'blocked-by-sonar': 'fixed and verified, but the SonarQube gate failed on the PR',
-  'gate-unknown': 'fixed and verified, PR open, SonarQube had no verdict in time',
+  'gate-unknown': 'fixed and verified, PR open, the shift got no SonarQube verdict',
   'not-verified': 'Tirion changed the test, but it still failed in the verify runs',
   'rejected-by-guard': 'the guard rejected Tirion\'s change before any verify run',
   'fixer-failed': 'Tirion did not produce a change',
@@ -149,9 +151,10 @@ function fixSection(fix: FixFact): string[] {
   const lines = [`### \`${fix.test}\``, '', `**Result:** ${outcomeWords[outcome] ?? outcome}.`];
   const details = fix.outcome;
   if (details?.cause) lines.push(`**Analyst's diagnosis:** ${details.cause}. ${details.evidence ?? ''}`.trimEnd());
-  if (details?.reproRate !== undefined) lines.push(`**Failure rate before the fix:** ${percent(details.reproRate)}.`);
+  if (details?.reproRate !== undefined) lines.push(`**Failure rate in the hunt round that caught it:** ${percent(details.reproRate)}.`);
   if (details?.pAtOldRate !== undefined) lines.push(`**Chance the verify runs were clean by luck:** ${percent(details.pAtOldRate)}.`);
-  if (details?.reason && outcome !== 'merge-ready') lines.push(`**Why it stopped:** ${details.reason}`);
+  if (details?.reason && outcome !== 'merge-ready') lines.push(`**Why it stopped:** ${details.reason}${details.reason.includes('404') ? ' (the shift asked before SonarCloud had analyzed the PR)' : ''}`);
+  if (fix.sonarNow) lines.push(`**SonarQube gate on the PR, checked when this report was written (${fix.sonarNow.checkedAt}):** ${fix.sonarNow.status}`);
   if (fix.error) lines.push(`**Error:** ${fix.error}`);
   if (details?.prUrl) lines.push(`**Pull request:** ${details.prUrl}`);
   return [...lines, ''];
@@ -229,8 +232,25 @@ export function renderHtml(markdown: string): string {
   return `<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>Night Shift morning report</title><style>${style}</style></head><body>\n${out.join('\n')}\n</body></html>\n`;
 }
 
-export function writeMorningReport(root: string): { markdownPath: string; htmlPath: string } {
+/** Asks SonarCloud for each pull request's gate now, so the report does not repeat a stale verdict. */
+export async function addSonarStatus(facts: ShiftFacts, fetchGate: typeof fetch = fetch): Promise<void> {
+  for (const fix of facts.fixes) {
+    const prNumber = /\/pull\/(\d+)$/.exec(fix.outcome?.prUrl ?? '')?.[1];
+    if (prNumber === undefined || fix.sonarKey === undefined) continue;
+    const checkedAt = new Date().toISOString();
+    try {
+      const response = await fetchGate(`https://sonarcloud.io/api/qualitygates/project_status?projectKey=${encodeURIComponent(fix.sonarKey)}&pullRequest=${prNumber}`);
+      const payload = response.ok ? await response.json() as { projectStatus?: { status?: string } } : undefined;
+      fix.sonarNow = { status: payload?.projectStatus?.status ?? `not available (HTTP ${response.status})`, checkedAt };
+    } catch (error) {
+      fix.sonarNow = { status: `not available (${String(error)})`, checkedAt };
+    }
+  }
+}
+
+export async function writeMorningReport(root: string, fetchGate: typeof fetch = fetch): Promise<{ markdownPath: string; htmlPath: string }> {
   const facts = collectShiftFacts(root);
+  await addSonarStatus(facts, fetchGate);
   const markdown = renderMarkdown(facts);
   const dir = join(root, 'runs', facts.shiftId);
   const markdownPath = join(dir, 'morning-report.md');

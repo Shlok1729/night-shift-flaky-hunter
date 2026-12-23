@@ -75,7 +75,18 @@ Shift logs, reports and facts are in [`runs/`](runs/):
 - `runs/shift-9fd6062f-…/`: the first attempt (Dec 21). 300 full-suite runs, 0 flaky tests, and it
   ended after 2 h 12 min on Omega's default 64-superstep limit. Kept, with a README, because it is
   what happened.
-- `runs/shift-757b7e50-…/`: the full shift (Dec 23), with its morning report.
+- `runs/shift-757b7e50-…/`: the full shift (Dec 23, 6.9 hours unattended). 865 full test-suite runs
+  (1,078,963 test executions), 3 flaky tests caught, 2 fixed by Tirion and verified with 30 runs
+  each, 2 pull requests on our forks, both with a passing SonarQube gate and left open for a human:
+  - [Shlok1729/undici#1](https://github.com/Shlok1729/undici/pull/1): `test/https.js` (failed 1 in
+    479 runs). Honest caveat: 30 clean runs prove little for a flake this rare, and the added
+    `connectTimeout` may match undici's default; it needs review.
+  - [Shlok1729/pino#1](https://github.com/Shlok1729/pino/pull/1): `sync-true.test.js` read the log
+    file before all 6 lines were flushed (`2 == 6`); the fix waits for all 6.
+
+  The laptop rebooted mid-shift; the shift resumed from its checkpoints (see `NOTE-restart.md`
+  there, including the one job lost because I edited its saved inputs).
+  [Morning report](runs/shift-757b7e50-bf43-4e79-952d-fddabb66c5f6/morning-report.md).
 
 ## What went wrong along the way (and is fixed)
 

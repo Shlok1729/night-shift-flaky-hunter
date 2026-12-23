@@ -1,0 +1,104 @@
+{
+  "shiftId": "shift-757b7e50-bf43-4e79-952d-fddabb66c5f6",
+  "startedAt": "2026-12-23T06:16:58.586Z",
+  "endedAt": "2026-12-23T13:10:31.674Z",
+  "hours": 6.892524444444445,
+  "targets": [
+    {
+      "name": "undici",
+      "runs": 479,
+      "testsPerRun": 1811,
+      "testExecutions": 864733,
+      "timedOutRuns": 7,
+      "flaky": [
+        {
+          "id": "test/cancel-unused-connect.js::h1, connectTimeout undefined: a connection attempt whose only request was aborted is destroyed",
+          "failed": 3,
+          "runs": 479,
+          "messages": [
+            "still pending after 2000ms"
+          ]
+        },
+        {
+          "id": "test/https.js::https get with tls opts ip",
+          "failed": 1,
+          "runs": 479,
+          "messages": [
+            "test timed out after 180000ms"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "pino",
+      "runs": 386,
+      "testsPerRun": 555,
+      "testExecutions": 214230,
+      "timedOutRuns": 0,
+      "flaky": [
+        {
+          "id": "test/transport/sync-true.test.js::thread-stream sync true should log synchronously",
+          "failed": 2,
+          "runs": 386,
+          "messages": [
+            "2 == 6"
+          ]
+        }
+      ]
+    }
+  ],
+  "fixes": [
+    {
+      "jobId": "fix-undici-test-https-js-https-get-with-tls",
+      "target": "undici",
+      "test": "test/https.js::https get with tls opts ip",
+      "status": "completed",
+      "outcome": {
+        "outcome": "gate-unknown",
+        "reason": "sonar status 404",
+        "cause": "network",
+        "evidence": "The test timed out after 180000ms while connecting to a locally bound HTTPS server using an IP address (127.0.0.1) with TLS options, which can occasionally experience loopback connection stalls or port binding delays under heavy concurrent test loads.",
+        "plan": "Ensure proper error handling or add explicit connection timeout options on the Client instance to prevent hanging indefinitely when socket connection or TLS handshake is delayed.",
+        "reproRate": 0.010309278350515464,
+        "pAtOldRate": 0.7327991606189858,
+        "prUrl": "https://github.com/Shlok1729/undici/pull/1"
+      },
+      "sonarKey": "Shlok1729_undici",
+      "sonarNow": {
+        "status": "OK",
+        "checkedAt": "2026-12-23T14:28:58.804Z"
+      }
+    },
+    {
+      "jobId": "fix-pino-test-transport-sync-true-test-js",
+      "target": "pino",
+      "test": "test/transport/sync-true.test.js::thread-stream sync true should log synchronously",
+      "status": "completed",
+      "outcome": {
+        "outcome": "gate-unknown",
+        "reason": "sonar status 404",
+        "cause": "timing",
+        "evidence": "The test writes 6 log messages synchronously using pino with a thread-stream transport, then immediately enters a tight `while` loop reading the destination file from disk. The assertion `assert.equal(flushData.length, 6)` fails with `2 == 6`, indicating that the loop broke out early when only 2 out of the 6 log lines had been flushed to disk because file I/O and worker thread writes are asynchronous or batched at the OS level.",
+        "plan": "Modify the test to ensure all 6 log lines are fully written and flushed before asserting on the length, or adjust the reading condition to wait until the line count reaches 6 instead of breaking on the first appearance of any lines.",
+        "reproRate": 0.009900990099009901,
+        "pAtOldRate": 0.741922917787124,
+        "prUrl": "https://github.com/Shlok1729/pino/pull/1"
+      },
+      "sonarKey": "Shlok1729_pino",
+      "sonarNow": {
+        "status": "OK",
+        "checkedAt": "2026-12-23T14:28:59.404Z"
+      }
+    }
+  ],
+  "resumes": [
+    "2026-12-23T06:41:33.378Z resumed job hunt-undici-d1 at step rerun_007"
+  ],
+  "failedJobs": [
+    {
+      "jobId": "hunt-undici-d1",
+      "error": "The workflow graph changed since this checkpoint was written. Resume with allowGraphChange: true to run it under the new graph."
+    }
+  ],
+  "fallbacks": 0
+}
