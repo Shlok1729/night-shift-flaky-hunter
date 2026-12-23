@@ -102,7 +102,7 @@ Real runs found real problems; each one is in the git history, two with evidence
   `--expose-gc` did not reach Node's per-file test processes; SonarCloud ran out of memory on the
   whole undici repo. All fixed; see the commits.
 - On a quiet machine undici and pino showed no flaky test in 300 runs. Their flakes appear under
-  contention, so targets run with `--test-concurrency=30` (CI-like), and verify uses the same setting.
+  contention, so targets run with `--test-concurrency=16` (CI-like; 30 froze the laptop), and verify uses the same setting.
 
 ## How it was built
 
@@ -113,6 +113,12 @@ Real runs found real problems; each one is in the git history, two with evidence
   rehearsals, and fixed what those runs exposed (commits say which).
 - **SonarQube Cloud** checks every push to `main`; the gate has stayed green after each fix.
   Forks are analyzed too (undici scoped to `lib/` and top-level tests to fit automatic analysis).
+
+### AI tools used besides Tirion
+
+- **Claude Code** (Anthropic): wrote the Tirion prompts, reviewed sessions, fixed bugs found in real runs.
+- **Google Gemini** (free API): the Omega analyst agent and the model behind headless Tirion as fixer.
+- **Groq** and **OpenAI** APIs: fallback models for the analyst; OpenAI also powered some Tirion build sessions.
 
 ## License
 
