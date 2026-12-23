@@ -13,3 +13,10 @@ longer stops the next round. Targets now run with `--test-concurrency=30` (CI-li
 3-run check under that setting showed a real timing flake in undici (`h2c-client.js`).
 
 `final-state.json` is the supervisor state at the end of this attempt.
+
+## Pull-the-plug test (recorded)
+
+During this shift the process was killed mid-run and started again. `log.md` line 37 shows the
+supervisor picking it up: `resumed job hunt-undici-d1 at step rerun_007`. Runs 000 to 006 were
+already saved in the job's checkpoint and were not run again; only the interrupted step ran again.
+The demo video shows this recording.
