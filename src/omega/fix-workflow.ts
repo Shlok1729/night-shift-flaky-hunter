@@ -596,7 +596,8 @@ async function defaultSonarGate(args: { target: HuntTarget; prNumber: number }, 
         if (status === 'OK') return { outcome: 'merge-ready' };
         if (status === 'ERROR') return { outcome: 'blocked-by-sonar', reason: 'sonar status ERROR' };
         if (status !== 'NONE') return { outcome: 'gate-unknown', reason: `sonar status ${status ?? 'missing'}` };
-      } else {
+      } else if (response.status !== 404) {
+        // 404 means SonarCloud has not analyzed this pull request yet: keep polling.
         return { outcome: 'gate-unknown', reason: `sonar status ${response.status}` };
       }
     } catch (error) {

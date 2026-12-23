@@ -112,6 +112,8 @@ describe('fix workflow helpers', () => {
       const readyTools = fixWorkflowTools({
         fetchGate: async () => {
           sequenceCalls += 1;
+          // SonarCloud answers 404 until it has analyzed the pull request.
+          if (sequenceCalls === 1) return { ok: false, status: 404 } as Response;
           return {
             ok: true,
             async json() {
